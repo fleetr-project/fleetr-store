@@ -9,9 +9,16 @@
 //! it ticks and peer messages and sends the messages it returns.
 //!
 //! The Raft log is the WAL: there is no separate store log.
+//!
+//! Before a committed compaction is applied, the audit records it would drop are appended
+//! to the replica's [`AuditSegment`], so [`Replica::audit`] keeps answering for them.
+//!
+//! shortcut: the audit segment is node-local and not part of the Raft snapshot, so a node
+//! that installs a snapshot taken after a compaction lacks the archived records of that
+//! compaction; ship the segment with snapshots when followers must answer full audit queries.
 
 use crate::codec::{Reader, Writer};
-use crate::{Command, Error, Revision, Store};
+use crate::{AuditQuery, AuditRecord, AuditSegment, Command, Error, MemAudit, Revision, Store};
 use fleetr_raft::{
     Config, Entry, HardState, Index, Input, Membership, Message, Node, ReadState, Snapshot,
 };
@@ -274,20 +281,29 @@ pub struct Ready {
     pub installed_snapshot: bool,
 }
 
-/// One store replica: a Raft [`Node`], its [`Wal`] and the MVCC [`Store`].
-pub struct Replica<W: Wal> {
+/// One store replica: a Raft [`Node`], its [`Wal`], the MVCC [`Store`] and the
+/// [`AuditSegment`] that keeps audit records of compacted revisions.
+pub struct Replica<W: Wal, A: AuditSegment = MemAudit> {
     node: Node,
     store: Store,
     wal: W,
+    audit: A,
     /// Highest log index reflected in `store`.
     applied: Index,
 }
 
 impl<W: Wal> Replica<W> {
-    /// Start from whatever `wal` holds (empty for a fresh node). Committed
+    /// [`Replica::open_with_audit`] with an in-memory audit segment.
+    pub fn open(cfg: Config, wal: W) -> io::Result<Self> {
+        Self::open_with_audit(cfg, wal, MemAudit::default())
+    }
+}
+
+impl<W: Wal, A: AuditSegment> Replica<W, A> {
+    /// Start from whatever `wal` and `audit` hold (empty for a fresh node). Committed
     /// entries after the snapshot are re-applied once the node learns the
     /// commit index.
-    pub fn open(cfg: Config, wal: W) -> io::Result<Self> {
+    pub fn open_with_audit(cfg: Config, wal: W, audit: A) -> io::Result<Self> {
         let (hs, snap, log) = wal.load();
         let (store, applied) = match &snap {
             Some(s) => (decode_image(&s.data)?, s.index),
@@ -297,6 +313,7 @@ impl<W: Wal> Replica<W> {
             node: Node::restore(cfg, hs, snap, log),
             store,
             wal,
+            audit,
             applied,
         })
     }
@@ -313,6 +330,15 @@ impl<W: Wal> Replica<W> {
     /// Give the WAL back, e.g. to reopen after a simulated crash.
     pub fn into_wal(self) -> W {
         self.wal
+    }
+    /// Give the WAL and the audit segment back.
+    pub fn into_parts(self) -> (W, A) {
+        (self.wal, self.audit)
+    }
+
+    /// Audit records matching `q`, archived and live, in revision order.
+    pub fn audit(&self, q: &AuditQuery) -> Vec<AuditRecord> {
+        self.store.audit(self.audit.records(), q)
     }
 
     /// Propose a store command; see [`Ready::proposed`].
@@ -357,6 +383,13 @@ impl<W: Wal> Replica<W> {
             // An undecodable payload was not proposed through `propose`; every
             // node skips it the same way, so state stays identical.
             if let Some(cmd) = Command::decode(&e.data) {
+                // Archive before applying: a crash in between re-applies the entry, and
+                // `last` keeps the re-archive from duplicating records.
+                let last = self.audit.records().last().map_or(0, |r| r.revision);
+                let recs = self.store.audit_to_archive(&cmd, last);
+                if !recs.is_empty() {
+                    self.audit.append(&recs)?;
+                }
                 ready.results.push((e.index, self.store.apply(cmd)));
             }
         }
@@ -496,5 +529,73 @@ mod tests {
             r.step(Input::Tick).unwrap();
         }
         assert!(r.node().role() == fleetr_raft::Role::Leader);
+    }
+
+    #[test]
+    fn audit_queries_are_identical_before_and_after_compaction_and_restart() {
+        use crate::{AuditQuery, FileAudit};
+        let cfg = || Config {
+            id: 1,
+            voters: vec![1],
+            election_ticks: 3,
+            heartbeat_ticks: 1,
+            seed: 1,
+        };
+        let path = tmp_path("audit");
+        let mut r =
+            Replica::open_with_audit(cfg(), MemWal::default(), FileAudit::open(&path).unwrap())
+                .unwrap();
+        while r.node().role() != fleetr_raft::Role::Leader {
+            r.step(Input::Tick).unwrap();
+        }
+        for (i, actor) in ["alice", "bob", "alice", "carol"].into_iter().enumerate() {
+            let cmd = Command::Audited {
+                actor: actor.into(),
+                reason: Some(format!("change {i}")),
+                cmd: Box::new(Command::Stamped {
+                    at_ms: 10 * i as u64,
+                    cmd: Box::new(Command::Put {
+                        key: format!("pods/{}", i % 2).into(),
+                        value: b"v".to_vec(),
+                    }),
+                }),
+            };
+            r.propose(&cmd).unwrap();
+        }
+        let queries = [
+            AuditQuery::default(),
+            AuditQuery {
+                actor: Some("alice".into()),
+                ..AuditQuery::default()
+            },
+            AuditQuery {
+                key_prefix: b"pods/1".to_vec(),
+                time_ms: 0..=15,
+                ..AuditQuery::default()
+            },
+            AuditQuery {
+                revisions: 2..=3,
+                ..AuditQuery::default()
+            },
+        ];
+        let answers =
+            |r: &Replica<MemWal, FileAudit>| queries.iter().map(|q| r.audit(q)).collect::<Vec<_>>();
+        let before = answers(&r);
+        assert_eq!(before[0].len(), 4);
+        assert_eq!(before[1].len(), 2);
+        assert_eq!(before[2].len(), 1);
+        r.propose(&Command::Compact { rev: 4 }).unwrap();
+        assert_eq!(r.store().compacted_revision(), 4);
+        assert_eq!(r.audit.records().len(), 3, "revisions 1..=3 archived");
+        assert_eq!(answers(&r), before);
+
+        // Restart: the log replays the compaction; the segment on disk is not duplicated.
+        let wal = r.into_wal();
+        let mut r = Replica::open_with_audit(cfg(), wal, FileAudit::open(&path).unwrap()).unwrap();
+        while r.store().compacted_revision() != 4 {
+            r.step(Input::Tick).unwrap();
+        }
+        assert_eq!(FileAudit::open(&path).unwrap().records().len(), 3);
+        assert_eq!(answers(&r), before);
     }
 }

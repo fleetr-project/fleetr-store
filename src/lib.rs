@@ -9,11 +9,19 @@
 //! command, so every replica derives the same revision-to-time index. [`Store::get_at_time`]
 //! reads by time and [`Store::retention_target`] turns a [`Retention`] policy into the
 //! revision a host should propose as [`Command::Compact`].
+//!
+//! Who and why enter through [`Command::Audited`]. Every write revision keeps an
+//! [`AuditRecord`]; before a compaction drops a revision, the host archives its record to an
+//! [`AuditSegment`] (see [`Store::audit_to_archive`]), and [`Store::audit`] answers queries
+//! over the archive plus the live records, so results do not change with compaction.
 
 use std::collections::BTreeMap;
 
+pub mod audit;
 mod codec;
 pub mod replica;
+
+pub use audit::{AuditOp, AuditQuery, AuditRecord, AuditSegment, FileAudit, MemAudit};
 
 use codec::{Reader, Writer};
 
@@ -49,7 +57,17 @@ pub enum Command {
         at_ms: u64,
         cmd: Box<Command>,
     },
+    /// Apply `cmd` on behalf of `actor`, for `reason`; recorded in the write's [`AuditRecord`].
+    /// [`Command::decode`] accepts it only outermost: around a `Stamped` or a plain command.
+    Audited {
+        actor: String,
+        reason: Option<String>,
+        cmd: Box<Command>,
+    },
 }
+
+/// Who wrote a revision and why.
+type By = (String, Option<String>);
 
 impl Command {
     /// Binary encoding used as a Raft entry payload.
@@ -84,6 +102,12 @@ impl Command {
                 w.u64(*at_ms);
                 w.0.extend_from_slice(&cmd.encode());
             }
+            Command::Audited { actor, reason, cmd } => {
+                w.u8(5);
+                w.bytes(actor.as_bytes());
+                w.opt_bytes(reason.as_ref().map(|s| s.as_bytes()));
+                w.0.extend_from_slice(&cmd.encode());
+            }
         }
         w.0
     }
@@ -91,20 +115,36 @@ impl Command {
     /// Inverse of [`Command::encode`]; `None` on malformed input.
     pub fn decode(b: &[u8]) -> Option<Command> {
         let mut r = Reader(b);
-        let cmd = if b.first() == Some(&4) {
+        let cmd = if r.0.first() == Some(&5) {
             r.u8()?;
-            Command::Stamped {
-                at_ms: r.u64()?,
-                cmd: Box::new(Self::decode_plain(&mut r)?),
+            Command::Audited {
+                actor: String::from_utf8(r.bytes()?).ok()?,
+                reason: match r.opt_bytes()? {
+                    None => None,
+                    Some(b) => Some(String::from_utf8(b).ok()?),
+                },
+                cmd: Box::new(Self::decode_stamped(&mut r)?),
             }
         } else {
-            Self::decode_plain(&mut r)?
+            Self::decode_stamped(&mut r)?
         };
         r.end()?;
         Some(cmd)
     }
 
-    /// Any command except `Stamped`, so untrusted input cannot nest deeply.
+    /// A `Stamped` around a plain command, or a plain command.
+    fn decode_stamped(r: &mut Reader) -> Option<Command> {
+        if r.0.first() != Some(&4) {
+            return Self::decode_plain(r);
+        }
+        r.u8()?;
+        Some(Command::Stamped {
+            at_ms: r.u64()?,
+            cmd: Box::new(Self::decode_plain(r)?),
+        })
+    }
+
+    /// Any command except the wrappers, so untrusted input cannot nest deeply.
     fn decode_plain(r: &mut Reader) -> Option<Command> {
         let cmd = match r.u8()? {
             0 => Command::Put {
@@ -165,6 +205,9 @@ pub struct Store {
     /// revision, so the newest revision at or before `t` is `range(..=t).next_back()`.
     /// Entries for revisions below `compacted` are dropped.
     by_time: BTreeMap<u64, Revision>,
+    /// Audit record of every write revision >= `compacted`; older ones live in the host's
+    /// [`AuditSegment`].
+    audit: BTreeMap<Revision, AuditRecord>,
 }
 
 impl Store {
@@ -188,17 +231,22 @@ impl Store {
     /// Apply one command. Writes return the new revision. A delete of an absent key and a
     /// compaction change no key and return the current revision unchanged.
     pub fn apply(&mut self, cmd: Command) -> Result<Revision, Error> {
+        self.apply_by(cmd, &By::default())
+    }
+
+    fn apply_by(&mut self, cmd: Command, by: &By) -> Result<Revision, Error> {
         match cmd {
+            Command::Audited { actor, reason, cmd } => self.apply_by(*cmd, &(actor, reason)),
             Command::Stamped { at_ms, cmd } => {
                 self.now_ms = self.now_ms.max(at_ms);
-                self.apply(*cmd)
+                self.apply_by(*cmd, by)
             }
-            Command::Put { key, value } => Ok(self.write(key, Some(value))),
+            Command::Put { key, value } => Ok(self.write(key, Some(value), by)),
             Command::Delete { key } => {
                 if self.latest(&key, self.current).is_none() {
                     return Ok(self.current);
                 }
-                Ok(self.write(key, None))
+                Ok(self.write(key, None, by))
             }
             Command::Cas {
                 key,
@@ -213,7 +261,7 @@ impl Store {
                 if actual == 0 && value.is_none() {
                     return Ok(self.current);
                 }
-                Ok(self.write(key, value))
+                Ok(self.write(key, value, by))
             }
             Command::Compact { rev } => {
                 self.compact(rev)?;
@@ -262,6 +310,36 @@ impl Store {
                 .map_or(0, |(_, &r)| r),
         };
         (target > self.compacted).then_some(target)
+    }
+
+    /// Audit records matching `q`, in revision order. `archived` is the host's
+    /// [`AuditSegment`] content; its records of still-readable revisions are ignored in
+    /// favour of the live ones, so archiving early or twice never duplicates a result.
+    pub fn audit(&self, archived: &[AuditRecord], q: &AuditQuery) -> Vec<AuditRecord> {
+        archived
+            .iter()
+            .filter(|r| r.revision < self.compacted)
+            .chain(self.audit.values())
+            .filter(|r| q.matches(r))
+            .cloned()
+            .collect()
+    }
+
+    /// The records a host must append to its [`AuditSegment`] before applying `cmd`:
+    /// for a compaction, every live record above `last_archived` (the segment's newest
+    /// revision) that the compaction would drop. Empty for any other command.
+    pub fn audit_to_archive(&self, cmd: &Command, last_archived: Revision) -> Vec<AuditRecord> {
+        let rev = match cmd {
+            Command::Compact { rev } => *rev,
+            Command::Stamped { cmd, .. } | Command::Audited { cmd, .. } => {
+                return self.audit_to_archive(cmd, last_archived)
+            }
+            _ => return Vec::new(),
+        };
+        self.audit
+            .range(last_archived.saturating_add(1)..rev.max(last_archived.saturating_add(1)))
+            .map(|(_, r)| r.clone())
+            .collect()
     }
 
     /// All live keys in `[start, end)` at `at` (latest when `None`), in key order.
@@ -318,6 +396,8 @@ impl Store {
             w.u64(*r);
             w.opt_bytes(v.as_deref());
         }
+        w.u64(self.audit.len() as u64);
+        self.audit.values().for_each(|r| r.write(&mut w));
         w.0
     }
 
@@ -330,6 +410,7 @@ impl Store {
             now_ms: r.u64()?,
             by_time: BTreeMap::new(),
             data: BTreeMap::new(),
+            audit: BTreeMap::new(),
         };
         for _ in 0..r.u64()? {
             let t = r.u64()?;
@@ -340,12 +421,29 @@ impl Store {
             let rev = r.u64()?;
             s.data.insert((k, rev), r.opt_bytes()?);
         }
+        for _ in 0..r.u64()? {
+            let rec = AuditRecord::read(&mut r)?;
+            s.audit.insert(rec.revision, rec);
+        }
         r.end()?;
         Some(s)
     }
 
-    fn write(&mut self, key: Key, value: Option<Value>) -> Revision {
+    fn write(&mut self, key: Key, value: Option<Value>, by: &By) -> Revision {
         self.current += 1;
+        let rec = AuditRecord {
+            revision: self.current,
+            key: key.clone(),
+            op: if value.is_some() {
+                AuditOp::Put
+            } else {
+                AuditOp::Delete
+            },
+            actor: by.0.clone(),
+            reason: by.1.clone(),
+            time_ms: self.now_ms,
+        };
+        self.audit.insert(self.current, rec);
         self.data.insert((key, self.current), value);
         self.by_time.insert(self.now_ms, self.current);
         self.current
@@ -407,6 +505,7 @@ impl Store {
             self.data.remove(&k);
         }
         self.by_time.retain(|_, r| *r >= rev);
+        self.audit = self.audit.split_off(&rev);
         self.compacted = rev;
         Ok(())
     }
@@ -613,6 +712,76 @@ mod tests {
         assert_eq!(s.by_time.keys().copied().collect::<Vec<_>>(), [30, 40, 50]);
     }
 
+    fn audited(actor: &str, reason: Option<&str>, cmd: Command) -> Command {
+        Command::Audited {
+            actor: actor.into(),
+            reason: reason.map(Into::into),
+            cmd: Box::new(cmd),
+        }
+    }
+
+    #[test]
+    fn audit_records_who_why_when_and_what_and_survives_compaction() {
+        let mut s = Store::new();
+        let p = |k: &str| Command::Put {
+            key: k.into(),
+            value: b"v".to_vec(),
+        };
+        s.apply(audited("alice", Some("deploy"), stamped(100, p("a"))))
+            .unwrap(); // 1
+        s.apply(p("b")).unwrap(); // 2, unattributed
+        s.apply(audited("bob", None, Command::Delete { key: "a".into() }))
+            .unwrap(); // 3
+                       // Failed and no-op writes leave no record.
+        let conflict = Command::Cas {
+            key: "a".into(),
+            expected_mod_rev: 9,
+            value: None,
+        };
+        assert!(s.apply(audited("eve", None, conflict)).is_err());
+        s.apply(audited("eve", None, Command::Delete { key: "z".into() }))
+            .unwrap();
+        let all = s.audit(&[], &AuditQuery::default());
+        let rec = |revision, key: &str, op, actor: &str, reason: Option<&str>| AuditRecord {
+            revision,
+            key: key.into(),
+            op,
+            actor: actor.into(),
+            reason: reason.map(Into::into),
+            time_ms: 100,
+        };
+        assert_eq!(
+            all,
+            [
+                rec(1, "a", AuditOp::Put, "alice", Some("deploy")),
+                rec(2, "b", AuditOp::Put, "", None),
+                rec(3, "a", AuditOp::Delete, "bob", None),
+            ]
+        );
+        let by_bob = AuditQuery {
+            actor: Some("bob".into()),
+            ..AuditQuery::default()
+        };
+        // Compaction to 3 drops revisions 1 and 2; archiving them first keeps the answers.
+        let compact = audited("ops", None, Command::Compact { rev: 3 });
+        let archive = s.audit_to_archive(&compact, 0);
+        assert_eq!(archive, all[..2]);
+        assert!(s.audit_to_archive(&p("x"), 0).is_empty());
+        s.apply(compact).unwrap();
+        assert_eq!(s.audit(&archive, &AuditQuery::default()), all);
+        assert_eq!(s.audit(&archive, &by_bob), all[2..]);
+        // Without the archive, compacted records are gone; live ones stay.
+        assert_eq!(s.audit(&[], &AuditQuery::default()), all[2..]);
+        // A duplicate archive of a live record is ignored; a re-archive adds nothing.
+        assert_eq!(s.audit(&all, &AuditQuery::default()), all);
+        assert!(s
+            .audit_to_archive(&Command::Compact { rev: 3 }, 2)
+            .is_empty());
+        // Live records travel with the snapshot.
+        let back = Store::from_bytes(&s.to_bytes()).unwrap();
+        assert_eq!(back.audit(&archive, &AuditQuery::default()), all);
+    }
+
     #[test]
     fn command_and_store_encoding_round_trip() {
         let cmds = [
@@ -632,6 +801,12 @@ mod tests {
                 value: Some(Vec::new()),
             },
             Command::Compact { rev: 3 },
+            audited(
+                "alice",
+                Some("why"),
+                stamped(5, Command::Delete { key: Vec::new() }),
+            ),
+            audited("", None, Command::Compact { rev: 1 }),
             stamped(
                 1 << 40,
                 Command::Put {
@@ -661,8 +836,20 @@ mod tests {
         let back = Store::from_bytes(&img).unwrap();
         assert_eq!(back.revision_at_time(1 << 40), s.revision_at_time(1 << 40));
         // Nested stamps are rejected on decode.
-        let nested = stamped(1, stamped(2, Command::Delete { key: Vec::new() }));
+        let del = || Command::Delete { key: Vec::new() };
+        let nested = stamped(1, stamped(2, del()));
         assert_eq!(Command::decode(&nested.encode()), None);
+        // Audited only outermost, at most once.
+        for bad in [
+            stamped(1, audited("a", None, del())),
+            audited("a", None, audited("b", None, del())),
+        ] {
+            assert_eq!(Command::decode(&bad.encode()), None, "{bad:?}");
+        }
+        // Actor and reason must be UTF-8.
+        let mut b = audited("a", None, del()).encode();
+        b[9] = 0xFF;
+        assert_eq!(Command::decode(&b), None);
     }
 
     /// xorshift64; tests only, keeps the crate dependency-free.
@@ -688,6 +875,9 @@ mod tests {
             // times[r] = write time of revision r (model of the time index); clock = store clock.
             let mut times: Vec<u64> = vec![0];
             let mut clock = 0u64;
+            // Full audit history (model) and the host's archive segment.
+            let mut all_audit: Vec<AuditRecord> = Vec::new();
+            let mut archive: Vec<AuditRecord> = Vec::new();
             for _ in 0..300 {
                 let key = vec![b'a' + rng.next(6) as u8];
                 let cur = hist.len() as u64 - 1;
@@ -752,7 +942,9 @@ mod tests {
                             Ok(cur)
                         }
                     }
-                    Command::Stamped { .. } => unreachable!("wrapped below"),
+                    Command::Stamped { .. } | Command::Audited { .. } => {
+                        unreachable!("wrapped below")
+                    }
                 };
                 // Half the commands are stamped; stamps sometimes go backwards (clamped).
                 let cmd = if rng.next(2) == 0 {
@@ -762,11 +954,55 @@ mod tests {
                 } else {
                     cmd
                 };
+                // Half are audited, by one of two actors, sometimes with a reason.
+                let by: By = match rng.next(4) {
+                    0 | 1 => Default::default(),
+                    n => (["alice", "bob"][n as usize - 2].into(), None),
+                };
+                let reason = (rng.next(2) == 0).then(|| format!("r{}", rng.next(3)));
+                let by = (by.0.clone(), reason.filter(|_| !by.0.is_empty()));
+                let cmd = if by.0.is_empty() {
+                    cmd
+                } else {
+                    audited(&by.0, by.1.as_deref(), cmd)
+                };
+                let last = archive.last().map_or(0, |r: &AuditRecord| r.revision);
+                archive.extend(s.audit_to_archive(&cmd, last));
                 assert_eq!(s.apply(cmd.clone()), expect, "seed {seed} cmd {cmd:?}");
                 if expect == Ok(cur + 1) {
+                    all_audit.push(AuditRecord {
+                        revision: cur + 1,
+                        key: key.clone(),
+                        op: if next.contains_key(&key) {
+                            AuditOp::Put
+                        } else {
+                            AuditOp::Delete
+                        },
+                        actor: by.0,
+                        reason: by.1,
+                        time_ms: clock,
+                    });
                     hist.push(next);
                     times.push(clock);
                 }
+                // Audit answers as if nothing was ever compacted.
+                let cur = hist.len() as u64 - 1;
+                let (r0, r1) = (rng.next(cur + 2), rng.next(cur + 2));
+                let (t0, t1) = (rng.next(clock + 2), rng.next(clock + 2));
+                let q = AuditQuery {
+                    key_prefix: match rng.next(3) {
+                        0 => vec![b'a' + rng.next(6) as u8],
+                        _ => Vec::new(),
+                    },
+                    actor: match rng.next(4) {
+                        0 => None,
+                        n => Some(["", "alice", "bob"][n as usize - 1].into()),
+                    },
+                    revisions: r0.min(r1)..=r0.max(r1),
+                    time_ms: t0.min(t1)..=t0.max(t1),
+                };
+                let want: Vec<_> = all_audit.iter().filter(|r| q.matches(r)).cloned().collect();
+                assert_eq!(s.audit(&archive, &q), want, "seed {seed} audit {q:?}");
                 let t = rng.next(clock + 3);
                 let want = (1..times.len()).rev().find(|&r| times[r] <= t).unwrap_or(0) as u64;
                 let want = if want < compacted {
