@@ -7,6 +7,11 @@
 
 use std::collections::BTreeMap;
 
+mod codec;
+pub mod replica;
+
+use codec::{Reader, Writer};
+
 pub type Key = Vec<u8>;
 pub type Value = Vec<u8>;
 pub type Revision = u64;
@@ -34,6 +39,60 @@ pub enum Command {
     },
 }
 
+impl Command {
+    /// Binary encoding used as a Raft entry payload.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        match self {
+            Command::Put { key, value } => {
+                w.u8(0);
+                w.bytes(key);
+                w.bytes(value);
+            }
+            Command::Delete { key } => {
+                w.u8(1);
+                w.bytes(key);
+            }
+            Command::Cas {
+                key,
+                expected_mod_rev,
+                value,
+            } => {
+                w.u8(2);
+                w.bytes(key);
+                w.u64(*expected_mod_rev);
+                w.opt_bytes(value.as_deref());
+            }
+            Command::Compact { rev } => {
+                w.u8(3);
+                w.u64(*rev);
+            }
+        }
+        w.0
+    }
+
+    /// Inverse of [`Command::encode`]; `None` on malformed input.
+    pub fn decode(b: &[u8]) -> Option<Command> {
+        let mut r = Reader(b);
+        let cmd = match r.u8()? {
+            0 => Command::Put {
+                key: r.bytes()?,
+                value: r.bytes()?,
+            },
+            1 => Command::Delete { key: r.bytes()? },
+            2 => Command::Cas {
+                key: r.bytes()?,
+                expected_mod_rev: r.u64()?,
+                value: r.opt_bytes()?,
+            },
+            3 => Command::Compact { rev: r.u64()? },
+            _ => return None,
+        };
+        r.end()?;
+        Some(cmd)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyValue {
     pub key: Key,
@@ -52,7 +111,7 @@ pub enum Error {
     CasConflict { actual: Revision },
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Store {
     /// `None` value = tombstone.
     data: BTreeMap<(Key, Revision), Option<Value>>,
@@ -151,6 +210,37 @@ impl Store {
         }
         flush(&mut out, last);
         Ok(out)
+    }
+
+    /// Full state image, used as the Raft snapshot payload.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.u64(self.current);
+        w.u64(self.compacted);
+        w.u64(self.data.len() as u64);
+        for ((k, r), v) in &self.data {
+            w.bytes(k);
+            w.u64(*r);
+            w.opt_bytes(v.as_deref());
+        }
+        w.0
+    }
+
+    /// Inverse of [`Store::to_bytes`]; `None` on malformed input.
+    pub fn from_bytes(b: &[u8]) -> Option<Store> {
+        let mut r = Reader(b);
+        let mut s = Store {
+            current: r.u64()?,
+            compacted: r.u64()?,
+            data: BTreeMap::new(),
+        };
+        for _ in 0..r.u64()? {
+            let k = r.bytes()?;
+            let rev = r.u64()?;
+            s.data.insert((k, rev), r.opt_bytes()?);
+        }
+        r.end()?;
+        Some(s)
     }
 
     fn write(&mut self, key: Key, value: Option<Value>) -> Revision {
@@ -333,6 +423,44 @@ mod tests {
             s.apply(Command::Compact { rev: 9 }),
             Err(Error::FutureRevision { current: 5 })
         );
+    }
+
+    #[test]
+    fn command_and_store_encoding_round_trip() {
+        let cmds = [
+            Command::Put {
+                key: b"k".to_vec(),
+                value: b"v".to_vec(),
+            },
+            Command::Delete { key: Vec::new() },
+            Command::Cas {
+                key: b"k".to_vec(),
+                expected_mod_rev: 7,
+                value: None,
+            },
+            Command::Cas {
+                key: b"k".to_vec(),
+                expected_mod_rev: 0,
+                value: Some(Vec::new()),
+            },
+            Command::Compact { rev: 3 },
+        ];
+        let mut s = Store::new();
+        for c in &cmds {
+            let b = c.encode();
+            assert_eq!(Command::decode(&b).as_ref(), Some(c));
+            assert_eq!(Command::decode(&b[..b.len() - 1]), None, "truncated");
+            let mut long = b.clone();
+            long.push(0);
+            assert_eq!(Command::decode(&long), None, "trailing bytes");
+            let _ = s.apply(c.clone());
+        }
+        put(&mut s, "a", "1");
+        s.apply(Command::Delete { key: "a".into() }).unwrap();
+        let img = s.to_bytes();
+        assert_eq!(Store::from_bytes(&img), Some(s.clone()));
+        assert_eq!(Store::from_bytes(&img[..img.len() - 1]), None);
+        assert_eq!(Command::decode(&[9]), None);
     }
 
     /// xorshift64; tests only, keeps the crate dependency-free.

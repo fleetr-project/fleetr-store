@@ -4,3 +4,6 @@ version = "0.0.0"
 edition = "2021"
 description = "etcd-like KV store: Raft log as WAL, in-memory MVCC, snapshots and log compaction, time-travel reads."
 publish = false
+
+[dependencies]
+fleetr-raft = { git = "https://github.com/fleetr-project/fleetr-raft", branch = "main" }

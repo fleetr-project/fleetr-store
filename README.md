@@ -6,3 +6,9 @@ Part of [fleetr](https://github.com/fleetr-project/fleetr). Goals, rules and the
 [GOAL.md](https://github.com/fleetr-project/fleetr/blob/main/GOAL.md), [RULES.md](https://github.com/fleetr-project/fleetr/blob/main/RULES.md), [Issues](https://github.com/fleetr-project/fleetr/issues).
 
 Run the quality gate with `bash scripts/check.sh`.
+
+## Status
+- `Store`: pure MVCC state machine (`apply(Command)`), revision reads, CAS on mod revision, MVCC compaction. `Command::encode` and `Store::to_bytes` give the Raft entry and snapshot encodings.
+- `replica::Replica`: Raft host for one node. Proposes encoded commands, persists Raft state through the `Wal` trait (`MemWal`, or `FileWal`: fsynced append-only records, rewritten on snapshot), applies committed entries in log order, and snapshots/restores the store for Raft log compaction.
+- Tests: `tests/replicated.rs` runs 3 replicas over a lossy, reordering network with random crashes, a forced leader kill every 150 ticks and log compaction, across 200 seeds; all replicas must agree on every applied result and converge to byte-identical state.
+- Not yet: network transport, ReadIndex reads through the store, a checksum per WAL record (see the `shortcut:` comments).
