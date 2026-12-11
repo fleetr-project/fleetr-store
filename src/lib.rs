@@ -4,6 +4,11 @@
 //! Every successful write creates a new global revision. Each version of a key is stored
 //! under `(key, revision)`; a delete stores a tombstone. Reads can target any revision in
 //! `[compacted, current]` (time travel); older reads return [`Error::Compacted`].
+//!
+//! Wall-clock time enters only through [`Command::Stamped`]: the proposer stamps the
+//! command, so every replica derives the same revision-to-time index. [`Store::get_at_time`]
+//! reads by time and [`Store::retention_target`] turns a [`Retention`] policy into the
+//! revision a host should propose as [`Command::Compact`].
 
 use std::collections::BTreeMap;
 
@@ -37,6 +42,13 @@ pub enum Command {
     Compact {
         rev: Revision,
     },
+    /// Apply `cmd` at wall-clock time `at_ms` (ms since the Unix epoch, read by the proposer).
+    /// The store clock never goes backwards: a stamp older than the clock is clamped to it.
+    /// [`Command::decode`] rejects a nested `Stamped`.
+    Stamped {
+        at_ms: u64,
+        cmd: Box<Command>,
+    },
 }
 
 impl Command {
@@ -67,6 +79,11 @@ impl Command {
                 w.u8(3);
                 w.u64(*rev);
             }
+            Command::Stamped { at_ms, cmd } => {
+                w.u8(4);
+                w.u64(*at_ms);
+                w.0.extend_from_slice(&cmd.encode());
+            }
         }
         w.0
     }
@@ -74,6 +91,21 @@ impl Command {
     /// Inverse of [`Command::encode`]; `None` on malformed input.
     pub fn decode(b: &[u8]) -> Option<Command> {
         let mut r = Reader(b);
+        let cmd = if b.first() == Some(&4) {
+            r.u8()?;
+            Command::Stamped {
+                at_ms: r.u64()?,
+                cmd: Box::new(Self::decode_plain(&mut r)?),
+            }
+        } else {
+            Self::decode_plain(&mut r)?
+        };
+        r.end()?;
+        Some(cmd)
+    }
+
+    /// Any command except `Stamped`, so untrusted input cannot nest deeply.
+    fn decode_plain(r: &mut Reader) -> Option<Command> {
         let cmd = match r.u8()? {
             0 => Command::Put {
                 key: r.bytes()?,
@@ -88,9 +120,19 @@ impl Command {
             3 => Command::Compact { rev: r.u64()? },
             _ => return None,
         };
-        r.end()?;
         Some(cmd)
     }
+}
+
+/// How much history to keep readable. Hosts turn it into a compaction with
+/// [`Store::retention_target`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Retention {
+    /// Keep the current revision and the `n` revisions before it readable.
+    Revisions(u64),
+    /// Keep every state of the last `ms` milliseconds readable, including the state that
+    /// was current exactly `ms` ago.
+    Duration { ms: u64 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,6 +159,12 @@ pub struct Store {
     data: BTreeMap<(Key, Revision), Option<Value>>,
     current: Revision,
     compacted: Revision,
+    /// Store clock: the latest (clamped) stamp applied, in ms. 0 until the first stamp.
+    now_ms: u64,
+    /// Write time -> newest revision written at that time. Times are monotonic in
+    /// revision, so the newest revision at or before `t` is `range(..=t).next_back()`.
+    /// Entries for revisions below `compacted` are dropped.
+    by_time: BTreeMap<u64, Revision>,
 }
 
 impl Store {
@@ -132,10 +180,19 @@ impl Store {
         self.compacted
     }
 
+    /// The store clock in ms: the latest stamp applied (see [`Command::Stamped`]).
+    pub fn now_ms(&self) -> u64 {
+        self.now_ms
+    }
+
     /// Apply one command. Writes return the new revision. A delete of an absent key and a
     /// compaction change no key and return the current revision unchanged.
     pub fn apply(&mut self, cmd: Command) -> Result<Revision, Error> {
         match cmd {
+            Command::Stamped { at_ms, cmd } => {
+                self.now_ms = self.now_ms.max(at_ms);
+                self.apply(*cmd)
+            }
             Command::Put { key, value } => Ok(self.write(key, Some(value))),
             Command::Delete { key } => {
                 if self.latest(&key, self.current).is_none() {
@@ -173,6 +230,38 @@ impl Store {
             value: value.clone(),
             mod_rev,
         }))
+    }
+
+    /// The revision that was current at wall-clock time `at_ms`: the newest revision written
+    /// at or before it (0 before the first write). `Error::Compacted` when that state was
+    /// compacted away.
+    pub fn revision_at_time(&self, at_ms: u64) -> Result<Revision, Error> {
+        let rev = self
+            .by_time
+            .range(..=at_ms)
+            .next_back()
+            .map_or(0, |(_, &r)| r);
+        self.check_rev(Some(rev))
+    }
+
+    /// Read `key` as it was at wall-clock time `at_ms`. Times after the store clock read
+    /// the current state.
+    pub fn get_at_time(&self, key: &[u8], at_ms: u64) -> Result<Option<KeyValue>, Error> {
+        self.get(key, Some(self.revision_at_time(at_ms)?))
+    }
+
+    /// The revision to propose as `Command::Compact` so that only `policy`'s window stays
+    /// readable, given the host's clock `now_ms`. `None` when nothing new would be dropped.
+    pub fn retention_target(&self, policy: Retention, now_ms: u64) -> Option<Revision> {
+        let target = match policy {
+            Retention::Revisions(n) => self.current.saturating_sub(n),
+            Retention::Duration { ms } => self
+                .by_time
+                .range(..=now_ms.saturating_sub(ms))
+                .next_back()
+                .map_or(0, |(_, &r)| r),
+        };
+        (target > self.compacted).then_some(target)
     }
 
     /// All live keys in `[start, end)` at `at` (latest when `None`), in key order.
@@ -217,6 +306,12 @@ impl Store {
         let mut w = Writer::default();
         w.u64(self.current);
         w.u64(self.compacted);
+        w.u64(self.now_ms);
+        w.u64(self.by_time.len() as u64);
+        for (t, r) in &self.by_time {
+            w.u64(*t);
+            w.u64(*r);
+        }
         w.u64(self.data.len() as u64);
         for ((k, r), v) in &self.data {
             w.bytes(k);
@@ -232,8 +327,14 @@ impl Store {
         let mut s = Store {
             current: r.u64()?,
             compacted: r.u64()?,
+            now_ms: r.u64()?,
+            by_time: BTreeMap::new(),
             data: BTreeMap::new(),
         };
+        for _ in 0..r.u64()? {
+            let t = r.u64()?;
+            s.by_time.insert(t, r.u64()?);
+        }
         for _ in 0..r.u64()? {
             let k = r.bytes()?;
             let rev = r.u64()?;
@@ -246,6 +347,7 @@ impl Store {
     fn write(&mut self, key: Key, value: Option<Value>) -> Revision {
         self.current += 1;
         self.data.insert((key, self.current), value);
+        self.by_time.insert(self.now_ms, self.current);
         self.current
     }
 
@@ -304,6 +406,7 @@ impl Store {
         for k in drop {
             self.data.remove(&k);
         }
+        self.by_time.retain(|_, r| *r >= rev);
         self.compacted = rev;
         Ok(())
     }
@@ -425,6 +528,91 @@ mod tests {
         );
     }
 
+    fn stamped(at_ms: u64, cmd: Command) -> Command {
+        Command::Stamped {
+            at_ms,
+            cmd: Box::new(cmd),
+        }
+    }
+
+    fn put_at(s: &mut Store, at_ms: u64, k: &str, v: &str) -> Revision {
+        s.apply(stamped(
+            at_ms,
+            Command::Put {
+                key: k.into(),
+                value: v.into(),
+            },
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn time_travel_by_timestamp_boundaries() {
+        let mut s = Store::new();
+        assert_eq!(s.revision_at_time(0), Ok(0));
+        assert_eq!(put_at(&mut s, 100, "a", "1"), 1);
+        assert_eq!(put_at(&mut s, 100, "a", "2"), 2);
+        assert_eq!(put_at(&mut s, 200, "a", "3"), 3);
+        // A stamp behind the clock is clamped: rev 4 is recorded at 200, not 150.
+        assert_eq!(put_at(&mut s, 150, "b", "1"), 4);
+        assert_eq!(s.now_ms(), 200);
+        // A failed or no-op stamped command still advances the clock but adds no revision.
+        assert_eq!(
+            s.apply(stamped(300, Command::Delete { key: "z".into() })),
+            Ok(4)
+        );
+        assert_eq!(s.now_ms(), 300);
+        for (t, rev) in [(0, 0), (99, 0), (100, 2), (149, 2), (199, 2), (200, 4)] {
+            assert_eq!(s.revision_at_time(t), Ok(rev), "at {t}");
+        }
+        assert_eq!(s.revision_at_time(u64::MAX), Ok(4));
+        let at = |t| {
+            s.get_at_time(b"a", t)
+                .unwrap()
+                .map(|kv| String::from_utf8(kv.value).unwrap())
+        };
+        assert_eq!(at(99), None);
+        assert_eq!(at(100).as_deref(), Some("2"));
+        assert_eq!(at(199).as_deref(), Some("2"));
+        assert_eq!(at(200).as_deref(), Some("3"));
+        assert_eq!(s.get_at_time(b"b", 199), Ok(None));
+    }
+
+    #[test]
+    fn retention_drives_compaction_and_time_reads_outside_fail() {
+        let mut s = Store::new();
+        for (i, t) in [10, 20, 30, 40, 50].into_iter().enumerate() {
+            put_at(&mut s, t, "a", &i.to_string()); // revs 1..=5
+        }
+        assert_eq!(s.retention_target(Retention::Revisions(2), 0), Some(3));
+        assert_eq!(s.retention_target(Retention::Revisions(5), 0), None);
+        assert_eq!(s.retention_target(Retention::Revisions(9), 0), None);
+        // Keep the last 25 ms at now=55: the state at t=30 (rev 3) must stay readable.
+        assert_eq!(
+            s.retention_target(Retention::Duration { ms: 25 }, 55),
+            Some(3)
+        );
+        assert_eq!(s.retention_target(Retention::Duration { ms: 50 }, 55), None);
+        // A host clock behind the window start (no underflow) keeps everything.
+        assert_eq!(s.retention_target(Retention::Duration { ms: 99 }, 5), None);
+        s.apply(Command::Compact { rev: 3 }).unwrap();
+        assert_eq!(s.retention_target(Retention::Revisions(2), 0), None);
+        assert_eq!(s.retention_target(Retention::Duration { ms: 25 }, 55), None);
+        // Inside the window: readable, including the boundary.
+        assert_eq!(s.revision_at_time(30), Ok(3));
+        assert_eq!(s.get_at_time(b"a", 39).unwrap().unwrap().value, b"2");
+        // Outside: an explicit error naming the oldest readable revision.
+        for t in [0, 10, 29] {
+            assert_eq!(
+                s.get_at_time(b"a", t),
+                Err(Error::Compacted { compacted: 3 }),
+                "at {t}"
+            );
+        }
+        // Index entries below the compaction point are gone, the rest remain.
+        assert_eq!(s.by_time.keys().copied().collect::<Vec<_>>(), [30, 40, 50]);
+    }
+
     #[test]
     fn command_and_store_encoding_round_trip() {
         let cmds = [
@@ -444,6 +632,13 @@ mod tests {
                 value: Some(Vec::new()),
             },
             Command::Compact { rev: 3 },
+            stamped(
+                1 << 40,
+                Command::Put {
+                    key: b"t".to_vec(),
+                    value: b"v".to_vec(),
+                },
+            ),
         ];
         let mut s = Store::new();
         for c in &cmds {
@@ -461,6 +656,13 @@ mod tests {
         assert_eq!(Store::from_bytes(&img), Some(s.clone()));
         assert_eq!(Store::from_bytes(&img[..img.len() - 1]), None);
         assert_eq!(Command::decode(&[9]), None);
+        // The clock and time index travel with the snapshot.
+        assert_eq!(s.now_ms(), 1 << 40);
+        let back = Store::from_bytes(&img).unwrap();
+        assert_eq!(back.revision_at_time(1 << 40), s.revision_at_time(1 << 40));
+        // Nested stamps are rejected on decode.
+        let nested = stamped(1, stamped(2, Command::Delete { key: Vec::new() }));
+        assert_eq!(Command::decode(&nested.encode()), None);
     }
 
     /// xorshift64; tests only, keeps the crate dependency-free.
@@ -483,6 +685,9 @@ mod tests {
             let mut s = Store::new();
             let mut hist: Vec<Snap> = vec![Snap::new()];
             let mut compacted = 0;
+            // times[r] = write time of revision r (model of the time index); clock = store clock.
+            let mut times: Vec<u64> = vec![0];
+            let mut clock = 0u64;
             for _ in 0..300 {
                 let key = vec![b'a' + rng.next(6) as u8];
                 let cur = hist.len() as u64 - 1;
@@ -547,11 +752,29 @@ mod tests {
                             Ok(cur)
                         }
                     }
+                    Command::Stamped { .. } => unreachable!("wrapped below"),
+                };
+                // Half the commands are stamped; stamps sometimes go backwards (clamped).
+                let cmd = if rng.next(2) == 0 {
+                    let at_ms = (clock + rng.next(20)).saturating_sub(5);
+                    clock = clock.max(at_ms);
+                    stamped(at_ms, cmd)
+                } else {
+                    cmd
                 };
                 assert_eq!(s.apply(cmd.clone()), expect, "seed {seed} cmd {cmd:?}");
                 if expect == Ok(cur + 1) {
                     hist.push(next);
+                    times.push(clock);
                 }
+                let t = rng.next(clock + 3);
+                let want = (1..times.len()).rev().find(|&r| times[r] <= t).unwrap_or(0) as u64;
+                let want = if want < compacted {
+                    Err(Error::Compacted { compacted })
+                } else {
+                    Ok(want)
+                };
+                assert_eq!(s.revision_at_time(t), want, "seed {seed} time {t}");
                 // Check every readable and unreadable revision.
                 let cur = hist.len() as u64 - 1;
                 let at = rng.next(cur + 2);
