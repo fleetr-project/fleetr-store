@@ -867,7 +867,8 @@ mod tests {
     #[test]
     fn randomized_against_naive_model() {
         type Snap = BTreeMap<Key, (Value, Revision)>;
-        for seed in 1..=200u64 {
+        let seeds: u64 = std::env::var("FLEETR_STORE_SEEDS").map_or(200, |v| v.parse().unwrap());
+        for seed in 1..=seeds {
             let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
             let mut s = Store::new();
             let mut hist: Vec<Snap> = vec![Snap::new()];
@@ -985,8 +986,15 @@ mod tests {
                     hist.push(next);
                     times.push(clock);
                 }
-                // Audit answers as if nothing was ever compacted.
+                // Compaction footprint: every revision > compacted wrote exactly one version, and
+                // the newest version <= compacted survives only for keys live at `compacted`.
                 let cur = hist.len() as u64 - 1;
+                assert_eq!(
+                    s.data.len() as u64,
+                    cur - compacted + hist[compacted as usize].len() as u64,
+                    "seed {seed} footprint after {cmd:?}"
+                );
+                // Audit answers as if nothing was ever compacted.
                 let (r0, r1) = (rng.next(cur + 2), rng.next(cur + 2));
                 let (t0, t1) = (rng.next(clock + 2), rng.next(clock + 2));
                 let q = AuditQuery {
@@ -1033,17 +1041,29 @@ mod tests {
                         .unwrap()
                         .map(|kv| (kv.value, kv.mod_rev));
                     assert_eq!(got, m.get(&k).cloned(), "seed {seed} get at {at}");
+                    // Bounds of length 0..=2 cover the empty key, prefixes and start >= end;
+                    // an empty end means no upper bound.
+                    let bound = |rng: &mut Rng| -> Key {
+                        (0..rng.next(3)).map(|_| b'a' + rng.next(6) as u8).collect()
+                    };
+                    let start = bound(&mut rng);
+                    let end = if rng.next(4) == 0 {
+                        Vec::new()
+                    } else {
+                        bound(&mut rng)
+                    };
                     let got: Snap = s
-                        .range(b"b", b"e", Some(at))
+                        .range(&start, &end, Some(at))
                         .unwrap()
                         .into_iter()
                         .map(|kv| (kv.key, (kv.value, kv.mod_rev)))
                         .collect();
                     let want: Snap = m
-                        .range(b"b".to_vec()..b"e".to_vec())
+                        .iter()
+                        .filter(|(k, _)| **k >= start && (end.is_empty() || **k < end))
                         .map(|(k, v)| (k.clone(), v.clone()))
                         .collect();
-                    assert_eq!(got, want, "seed {seed} range at {at}");
+                    assert_eq!(got, want, "seed {seed} range {start:?}..{end:?} at {at}");
                 }
             }
         }
