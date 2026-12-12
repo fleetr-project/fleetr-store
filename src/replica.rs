@@ -449,6 +449,36 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_with_conflicting_term_drops_whole_suffix() {
+        let log: Vec<Entry> = (1..=5).map(|i| entry(1, i, b"v")).collect();
+        let snap = |index, term| Snapshot {
+            index,
+            term,
+            ..Snapshot::default()
+        };
+        let p = tmp_path("conflicting-snapshot");
+        let mut mem = MemWal::default();
+        let mut file = FileWal::open(&p).unwrap();
+        for w in [&mut mem as &mut dyn Wal, &mut file as &mut dyn Wal] {
+            w.append(&log).unwrap();
+            // Index 2 is inside the log, but its stored term is 1, not 9:
+            // entries 3..=5 must go too, not only the prefix.
+            w.save_snapshot(&snap(2, 9)).unwrap();
+            let (_, s, entries) = w.load();
+            assert_eq!(s.unwrap().index, 2);
+            assert!(entries.is_empty(), "suffix kept: {entries:?}");
+        }
+        let (_, s, entries) = FileWal::open(&p).unwrap().load();
+        assert_eq!((s.unwrap().index, entries.len()), (2, 0));
+
+        // Control: a matching term keeps exactly the entries after the snapshot.
+        let mut mem = MemWal::default();
+        mem.append(&log).unwrap();
+        mem.save_snapshot(&snap(2, 1)).unwrap();
+        assert_eq!(mem.load().2, log[2..].to_vec());
+    }
+
+    #[test]
     fn file_wal_reopens_to_the_same_state_and_drops_a_torn_tail() {
         let p = tmp_path("wal");
         let conf = Membership {
