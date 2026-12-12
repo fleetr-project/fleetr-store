@@ -122,6 +122,11 @@ impl FileWal {
         Ok(FileWal { path, file, mem })
     }
 
+    /// The file this WAL is stored in.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     fn write(&mut self, recs: &[Vec<u8>]) -> io::Result<()> {
         let mut w = Writer::default();
         for r in recs {
@@ -549,12 +554,17 @@ mod tests {
         let ready = r.propose(&put("1")).unwrap();
         assert!(ready.proposed.is_some());
         assert_eq!(ready.results, vec![(ready.proposed.unwrap(), Ok(1))]);
+        let snap_index = r.applied();
+        assert_eq!(Some(snap_index), ready.proposed);
         r.compact().unwrap();
         r.propose(&put("2")).unwrap();
         let want = r.store().clone();
         // Restart: snapshot restores rev 1, the log replays rev 2.
         let mut r = Replica::open(cfg(), r.into_wal()).unwrap();
         assert_eq!(r.store().current_revision(), 1);
+        // Right after reopen only the snapshot is applied; the log is replayed
+        // once the node learns the commit index.
+        assert_eq!(r.applied(), snap_index);
         while r.store() != &want {
             r.step(Input::Tick).unwrap();
         }
