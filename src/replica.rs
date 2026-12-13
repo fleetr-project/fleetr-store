@@ -13,9 +13,13 @@
 //! Before a committed compaction is applied, the audit records it would drop are appended
 //! to the replica's [`AuditSegment`], so [`Replica::audit`] keeps answering for them.
 //!
-//! shortcut: the audit segment is node-local and not part of the Raft snapshot, so a node
-//! that installs a snapshot taken after a compaction lacks the archived records of that
-//! compaction; ship the segment with snapshots when followers must answer full audit queries.
+//! The Raft snapshot image is the store image plus the whole audit segment, so a node that
+//! installs a snapshot taken after a compaction gets the archived records it lacks and
+//! answers audit queries like the leader.
+//!
+//! shortcut: the snapshot carries the whole audit segment, which is fine while it is small
+//! (the segment is already held in memory); ship only the records above the receiver's last
+//! revision, or stream them, once the segment exceeds a few MiB.
 
 use crate::codec::{Reader, Writer};
 use crate::{AuditQuery, AuditRecord, AuditSegment, Command, Error, MemAudit, Revision, Store};
@@ -310,8 +314,15 @@ impl<W: Wal, A: AuditSegment> Replica<W, A> {
     /// commit index.
     pub fn open_with_audit(cfg: Config, wal: W, audit: A) -> io::Result<Self> {
         let (hs, snap, log) = wal.load();
+        let mut audit = audit;
         let (store, applied) = match &snap {
-            Some(s) => (decode_image(&s.data)?, s.index),
+            Some(s) => {
+                let (store, archived) = decode_image(&s.data)?;
+                // A crash between saving a snapshot and archiving its records leaves the
+                // segment short; the image is the source of the missing records.
+                merge_archived(&mut audit, &archived)?;
+                (store, s.index)
+            }
             None => (Store::new(), 0),
         };
         Ok(Replica {
@@ -353,7 +364,10 @@ impl<W: Wal, A: AuditSegment> Replica<W, A> {
 
     /// Snapshot the store at the applied index and compact the Raft log.
     pub fn compact(&mut self) -> io::Result<Ready> {
-        let (index, data) = (self.applied, self.store.to_bytes());
+        let (index, data) = (
+            self.applied,
+            encode_image(&self.store, self.audit.records()),
+        );
         self.step(Input::Compact { index, data })
     }
 
@@ -366,9 +380,18 @@ impl<W: Wal, A: AuditSegment> Replica<W, A> {
             ..Ready::default()
         };
         if let Some(s) = out.snapshot {
+            let installed = if s.index > self.applied {
+                let (store, archived) = decode_image(&s.data)?;
+                // Archive first: if we crash before the WAL has the snapshot, the extra
+                // records are skipped later by the revision check.
+                merge_archived(&mut self.audit, &archived)?;
+                Some(store)
+            } else {
+                None
+            };
             self.wal.save_snapshot(&s)?;
-            if s.index > self.applied {
-                self.store = decode_image(&s.data)?;
+            if let Some(store) = installed {
+                self.store = store;
                 self.applied = s.index;
                 ready.installed_snapshot = true;
             }
@@ -403,9 +426,35 @@ impl<W: Wal, A: AuditSegment> Replica<W, A> {
     }
 }
 
-fn decode_image(data: &[u8]) -> io::Result<Store> {
-    Store::from_bytes(data)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "corrupt store snapshot"))
+/// Snapshot image: the store image followed by the audit segment.
+fn encode_image(store: &Store, archived: &[AuditRecord]) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.bytes(&store.to_bytes());
+    w.u64(archived.len() as u64);
+    archived.iter().for_each(|r| r.write(&mut w));
+    w.0
+}
+
+fn decode_image(data: &[u8]) -> io::Result<(Store, Vec<AuditRecord>)> {
+    let corrupt = || io::Error::new(io::ErrorKind::InvalidData, "corrupt store snapshot");
+    let mut r = Reader(data);
+    let store = Store::from_bytes(&r.bytes().ok_or_else(corrupt)?).ok_or_else(corrupt)?;
+    let mut archived = Vec::new();
+    for _ in 0..r.u64().ok_or_else(corrupt)? {
+        archived.push(AuditRecord::read(&mut r).ok_or_else(corrupt)?);
+    }
+    r.end().ok_or_else(corrupt)?;
+    Ok((store, archived))
+}
+
+/// Append the records of `archived` above the segment's last revision.
+fn merge_archived<A: AuditSegment>(audit: &mut A, archived: &[AuditRecord]) -> io::Result<()> {
+    let last = audit.records().last().map_or(0, |r| r.revision);
+    let from = archived.partition_point(|r| r.revision <= last);
+    if from < archived.len() {
+        audit.append(&archived[from..])?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -637,5 +686,93 @@ mod tests {
         }
         assert_eq!(FileAudit::open(&path).unwrap().records().len(), 3);
         assert_eq!(answers(&r), before);
+    }
+
+    type Node3 = Replica<MemWal, MemAudit>;
+
+    /// Deliver messages among live replicas until the network is quiet; node `cut` is
+    /// partitioned away (nothing to or from it is delivered).
+    fn pump(rs: &mut [Node3], cut: Option<u64>, ticks: usize) {
+        let mut queue: Vec<Message> = Vec::new();
+        for _ in 0..ticks {
+            for r in rs.iter_mut() {
+                queue.extend(r.step(Input::Tick).unwrap().messages);
+            }
+            while !queue.is_empty() {
+                for m in std::mem::take(&mut queue) {
+                    if Some(m.to) == cut || Some(m.from) == cut {
+                        continue;
+                    }
+                    let r = rs.iter_mut().find(|r| r.node().id() == m.to).unwrap();
+                    queue.extend(r.step(Input::Message(m)).unwrap().messages);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn follower_that_installs_a_snapshot_answers_audit_like_the_leader() {
+        let cfg = |id| Config {
+            id,
+            voters: vec![1, 2, 3],
+            election_ticks: 10,
+            heartbeat_ticks: 2,
+            seed: id,
+        };
+        let mut rs: Vec<Node3> = (1..=3)
+            .map(|id| Replica::open(cfg(id), MemWal::default()).unwrap())
+            .collect();
+        pump(&mut rs, None, 60);
+        let leader = rs
+            .iter()
+            .position(|r| r.node().role() == fleetr_raft::Role::Leader)
+            .expect("a leader");
+        let cut = rs[(leader + 1) % 3].node().id();
+        let audited = |i: u64| Command::Audited {
+            actor: format!("actor{}", i % 2),
+            reason: Some(format!("change {i}")),
+            cmd: Box::new(Command::Stamped {
+                at_ms: 10 * i,
+                cmd: Box::new(Command::Put {
+                    key: format!("pods/{i}").into(),
+                    value: b"v".to_vec(),
+                }),
+            }),
+        };
+        // One write replicates to everyone before the partition.
+        rs[leader].propose(&audited(0)).unwrap();
+        pump(&mut rs, None, 5);
+        // Writes and a compaction the cut-off follower misses, then a Raft snapshot
+        // that removes those log entries.
+        for i in 1..=4 {
+            // Replication messages go out with the next tick inside `pump`.
+            rs[leader].propose(&audited(i)).unwrap();
+            pump(&mut rs, Some(cut), 3);
+        }
+        rs[leader].propose(&Command::Compact { rev: 5 }).unwrap();
+        pump(&mut rs, Some(cut), 5);
+        for r in rs.iter_mut().filter(|r| r.node().id() != cut) {
+            r.compact().unwrap();
+        }
+        pump(&mut rs, Some(cut), 5);
+        let fi = rs.iter().position(|r| r.node().id() == cut).unwrap();
+        assert!(
+            rs[fi].store().compacted_revision() < 5,
+            "follower was cut off"
+        );
+
+        // Heal: the log is gone, so the follower must install the snapshot.
+        pump(&mut rs, None, 60);
+        assert_eq!(rs[fi].store().compacted_revision(), 5);
+        let q = AuditQuery::default();
+        let want = rs[leader].audit(&q);
+        assert_eq!(want.len(), 5);
+        assert_eq!(rs[fi].audit(&q), want);
+
+        // Restart the follower from its WAL and segment: still identical.
+        let (wal, audit) = rs.remove(fi).into_parts();
+        rs.insert(fi, Replica::open_with_audit(cfg(cut), wal, audit).unwrap());
+        pump(&mut rs, None, 30);
+        assert_eq!(rs[fi].audit(&q), want);
     }
 }
