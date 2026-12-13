@@ -1,67 +1,181 @@
-//! Three store replicas over Raft with a lossy, reordering network, random
-//! crashes, forced leader loss and log compaction must converge to identical
-//! store state, and must agree on the result of every applied command.
-//!
-//! shortcut: drives `fleetr_raft::Node`s with its own small network loop
-//! (seeded by `fleetr_sim::Rng`) because the Raft simulator has no pluggable
-//! state machine; move to the fleetr-sim harness once it can host one.
+//! Three store replicas over Raft on the `fleetr_sim::Sim` harness (lossy,
+//! duplicating, reordering network, partitions, random crashes, forced leader
+//! loss and log compaction) must converge to identical store state, and must
+//! agree on the result of every applied command.
 
-use fleetr_raft::{Config, Input, Message, NodeId, Role};
+use fleetr_raft::{Config, Input as RaftInput, Role};
 use fleetr_raft::{Entry, HardState, Snapshot};
-use fleetr_sim::Rng;
+use fleetr_sim::{Faults, Input, Node, NodeId, Sim, Time};
 use fleetr_store::replica::{FileWal, MemWal, Ready, Replica, Wal};
 use fleetr_store::{Command, Error, Revision};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
+use std::rc::Rc;
 
-const N: u64 = 3;
+const N: usize = 3;
 
-/// The WAL under test: in memory (it survives a crash because the host keeps
-/// it) or on disk (a crash drops the handle and a restart reopens the file).
+/// What survives a crash: an in-memory WAL the host keeps, or a file path.
+#[derive(Clone)]
+enum Disk {
+    Mem(Rc<RefCell<MemWal>>),
+    File(PathBuf),
+}
+
+/// The WAL under test, opened from a [`Disk`].
 enum AnyWal {
-    Mem(MemWal),
+    Mem(Rc<RefCell<MemWal>>),
     File(FileWal),
+}
+
+impl AnyWal {
+    fn open(disk: &Disk) -> Self {
+        match disk {
+            Disk::Mem(w) => AnyWal::Mem(w.clone()),
+            Disk::File(p) => AnyWal::File(FileWal::open(p).expect("reopen FileWal")),
+        }
+    }
 }
 
 impl Wal for AnyWal {
     fn load(&self) -> (HardState, Option<Snapshot>, Vec<Entry>) {
         match self {
-            AnyWal::Mem(w) => w.load(),
+            AnyWal::Mem(w) => w.borrow().load(),
             AnyWal::File(w) => w.load(),
         }
     }
     fn save_snapshot(&mut self, s: &Snapshot) -> io::Result<()> {
         match self {
-            AnyWal::Mem(w) => w.save_snapshot(s),
+            AnyWal::Mem(w) => w.borrow_mut().save_snapshot(s),
             AnyWal::File(w) => w.save_snapshot(s),
         }
     }
     fn save_hard_state(&mut self, hs: HardState) -> io::Result<()> {
         match self {
-            AnyWal::Mem(w) => w.save_hard_state(hs),
+            AnyWal::Mem(w) => w.borrow_mut().save_hard_state(hs),
             AnyWal::File(w) => w.save_hard_state(hs),
         }
     }
     fn append(&mut self, entries: &[Entry]) -> io::Result<()> {
         match self {
-            AnyWal::Mem(w) => w.append(entries),
+            AnyWal::Mem(w) => w.borrow_mut().append(entries),
             AnyWal::File(w) => w.append(entries),
         }
     }
 }
 
-/// What survives a crash.
-enum Disk {
-    Mem(MemWal),
-    File(PathBuf),
+/// Cross-node observations shared by all wrappers of one run.
+#[derive(Default)]
+struct Shared {
+    /// First result seen for each applied log index; every node must agree.
+    results: BTreeMap<u64, Result<Revision, Error>>,
+    terms_led: BTreeMap<u64, u64>,
+    snapshots_installed: usize,
 }
 
-enum Slot {
-    Up(Box<Replica<AnyWal>>),
-    /// Crashed: only the disk survives.
-    Down(Disk),
+/// External commands the test sends to a replica.
+#[derive(Debug)]
+enum Cmd {
+    Propose(Command),
+    Compact,
 }
+
+/// A `Replica` as a simulator node. Raft ids are `sim id + 1`.
+struct R {
+    sim_id: NodeId,
+    disk: Disk,
+    /// Counts restarts so each incarnation gets its own Raft seed.
+    incarnation: u64,
+    replica: Replica<AnyWal>,
+    shared: Rc<RefCell<Shared>>,
+}
+
+impl R {
+    fn new(sim_id: NodeId, disk: Disk, incarnation: u64, shared: Rc<RefCell<Shared>>) -> Self {
+        let cfg = Config {
+            id: sim_id as u64 + 1,
+            voters: (1..=N as u64).collect(),
+            election_ticks: 10,
+            heartbeat_ticks: 2,
+            seed: (sim_id as u64) << 32 | incarnation,
+        };
+        let replica = Replica::open(cfg, AnyWal::open(&disk)).expect("open");
+        R {
+            sim_id,
+            disk,
+            incarnation,
+            replica,
+            shared,
+        }
+    }
+
+    fn is_leader(&self) -> bool {
+        self.replica.node().role() == Role::Leader
+    }
+
+    fn absorb(&mut self, ready: Ready) -> Vec<(NodeId, fleetr_raft::Message)> {
+        let mut sh = self.shared.borrow_mut();
+        for (index, res) in ready.results {
+            let first = sh.results.entry(index).or_insert_with(|| res.clone());
+            assert_eq!(
+                *first, res,
+                "node {} applied index {index} differently",
+                self.sim_id
+            );
+        }
+        sh.snapshots_installed += ready.installed_snapshot as usize;
+        let node = self.replica.node();
+        if node.role() == Role::Leader {
+            let (term, id) = (node.term(), self.sim_id);
+            let prev = *sh.terms_led.entry(term).or_insert(id as u64);
+            assert_eq!(prev, id as u64, "two leaders in term {term}");
+        }
+        ready
+            .messages
+            .into_iter()
+            .map(|m| (m.to as usize - 1, m))
+            .collect()
+    }
+}
+
+impl Node for R {
+    type Msg = fleetr_raft::Message;
+    type Cmd = Cmd;
+
+    fn handle(&mut self, _now: Time, input: Input<Self::Msg, Cmd>) -> Vec<(NodeId, Self::Msg)> {
+        let ready = match input {
+            Input::Message { msg, .. } => self.replica.step(RaftInput::Message(msg)),
+            Input::Tick => self.replica.step(RaftInput::Tick),
+            Input::Command(Cmd::Propose(c)) => self.replica.propose(&c),
+            Input::Command(Cmd::Compact) => self.replica.compact(),
+        }
+        .unwrap();
+        self.absorb(ready)
+    }
+
+    /// Reopen from the persisted WAL only; the old handle is dropped by the
+    /// simulator right after.
+    fn recover(&self) -> Self {
+        R::new(
+            self.sim_id,
+            self.disk.clone(),
+            self.incarnation + 1,
+            self.shared.clone(),
+        )
+    }
+}
+
+const FAULTS: Faults = Faults {
+    drop: 100,
+    duplicate: 30,
+    max_delay: 3,
+    partition: 10,
+    heal: 100,
+    crash: 3,
+    restart: 100,
+    max_down: 2,
+};
 
 #[derive(Default, Debug)]
 struct Stats {
@@ -72,194 +186,91 @@ struct Stats {
 }
 
 struct Cluster {
-    rng: Rng,
-    now: u64,
-    seq: u64,
-    slots: BTreeMap<NodeId, Slot>,
-    in_flight: BTreeMap<(u64, u64), Message>,
-    /// First result seen for each applied log index; every node must agree.
-    results: BTreeMap<u64, Result<Revision, Error>>,
-    terms_led: BTreeMap<u64, NodeId>,
-    drop: u32,
+    sim: Sim<R>,
+    shared: Rc<RefCell<Shared>>,
     stats: Stats,
+}
+
+fn random_command(sim: &mut Sim<R>) -> Command {
+    let rng = sim.rng();
+    let key = vec![b'a' + rng.below(5) as u8];
+    let value = vec![rng.below(256) as u8];
+    match rng.below(10) {
+        0..=4 => Command::Put { key, value },
+        5..=6 => Command::Delete { key },
+        7..=8 => Command::Cas {
+            key,
+            expected_mod_rev: rng.below(20),
+            value: Some(value),
+        },
+        _ => Command::Compact { rev: rng.below(40) },
+    }
 }
 
 impl Cluster {
     /// `dir`: run every node on a `FileWal` in this directory instead of a
     /// `MemWal`.
     fn new(seed: u64, dir: Option<&std::path::Path>) -> Self {
-        let mut c = Cluster {
-            rng: Rng::new(seed),
-            now: 0,
-            seq: 0,
-            slots: BTreeMap::new(),
-            in_flight: BTreeMap::new(),
-            results: BTreeMap::new(),
-            terms_led: BTreeMap::new(),
-            drop: 100,
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        let nodes = (0..N)
+            .map(|id| {
+                let disk = match dir {
+                    Some(d) => Disk::File(d.join(format!("node{}.wal", id + 1))),
+                    None => Disk::Mem(Rc::default()),
+                };
+                R::new(id, disk, 0, shared.clone())
+            })
+            .collect();
+        Cluster {
+            sim: Sim::new(nodes, seed, FAULTS),
+            shared,
             stats: Stats::default(),
-        };
-        for id in 1..=N {
-            let disk = match dir {
-                Some(d) => Disk::File(d.join(format!("node{id}.wal"))),
-                None => Disk::Mem(MemWal::default()),
-            };
-            c.slots.insert(id, Slot::Down(disk));
-            c.start(id);
-        }
-        c
-    }
-
-    fn start(&mut self, id: NodeId) {
-        let cfg = Config {
-            id,
-            voters: (1..=N).collect(),
-            election_ticks: 10,
-            heartbeat_ticks: 2,
-            seed: self.rng.next_u64(),
-        };
-        let Some(Slot::Down(disk)) = self.slots.remove(&id) else {
-            panic!("start of a live node")
-        };
-        let wal = match disk {
-            Disk::Mem(w) => AnyWal::Mem(w),
-            Disk::File(p) => AnyWal::File(FileWal::open(p).expect("reopen FileWal")),
-        };
-        let r = Replica::open(cfg, wal).expect("open");
-        self.slots.insert(id, Slot::Up(Box::new(r)));
-    }
-
-    fn crash(&mut self, id: NodeId) {
-        let slot = match self.slots.remove(&id).expect("known node") {
-            Slot::Up(r) => Slot::Down(match r.into_wal() {
-                AnyWal::Mem(w) => Disk::Mem(w),
-                // Dropping the FileWal closes the file; only the path is kept.
-                AnyWal::File(w) => Disk::File(w.path().to_path_buf()),
-            }),
-            down => down,
-        };
-        self.slots.insert(id, slot);
-    }
-
-    fn live(&self, id: NodeId) -> Option<&Replica<AnyWal>> {
-        match &self.slots[&id] {
-            Slot::Up(r) => Some(r),
-            Slot::Down(_) => None,
         }
     }
 
     fn leader(&self) -> Option<NodeId> {
-        (1..=N)
-            .filter_map(|id| self.live(id))
-            .filter(|r| r.node().role() == Role::Leader)
-            .max_by_key(|r| r.node().term())
-            .map(|r| r.node().id())
-    }
-
-    fn handle(&mut self, id: NodeId, ready: Ready) {
-        for m in ready.messages {
-            if self.rng.chance(self.drop) {
-                continue;
-            }
-            self.seq += 1;
-            let at = self.now + self.rng.below(4);
-            self.in_flight.insert((at, self.seq), m);
-        }
-        for (index, res) in ready.results {
-            let first = self.results.entry(index).or_insert_with(|| res.clone());
-            assert_eq!(*first, res, "node {id} applied index {index} differently");
-        }
-        self.stats.snapshots_installed += ready.installed_snapshot as usize;
-    }
-
-    fn input(&mut self, id: NodeId, f: impl FnOnce(&mut Replica<AnyWal>) -> Ready) {
-        let Some(Slot::Up(r)) = self.slots.get_mut(&id) else {
-            return;
-        };
-        let ready = f(r);
-        let (role, term) = (r.node().role(), r.node().term());
-        self.handle(id, ready);
-        if role == Role::Leader {
-            let prev = *self.terms_led.entry(term).or_insert(id);
-            assert_eq!(prev, id, "two leaders in term {term}");
-        }
-    }
-
-    fn random_command(&mut self) -> Command {
-        let key = vec![b'a' + self.rng.below(5) as u8];
-        let value = vec![self.rng.below(256) as u8];
-        match self.rng.below(10) {
-            0..=4 => Command::Put { key, value },
-            5..=6 => Command::Delete { key },
-            7..=8 => Command::Cas {
-                key,
-                expected_mod_rev: self.rng.below(20),
-                value: Some(value),
-            },
-            _ => Command::Compact {
-                rev: self.rng.below(40),
-            },
-        }
+        (0..N)
+            .filter(|&id| self.sim.is_up(id) && self.sim.node(id).is_leader())
+            .max_by_key(|&id| self.sim.node(id).replica.node().term())
     }
 
     fn step(&mut self, chaos: bool) {
-        self.now += 1;
         if chaos {
             // Leader loss: periodically kill the current leader.
-            if self.now.is_multiple_of(150) {
+            if (self.sim.now() + 1).is_multiple_of(150) {
                 if let Some(l) = self.leader() {
-                    self.crash(l);
+                    self.sim.crash(l);
                     self.stats.leader_losses += 1;
                 }
             }
-            if self.rng.chance(3) {
-                let id = 1 + self.rng.below(N);
-                self.crash(id);
-            }
-            for id in 1..=N {
-                if self.live(id).is_none() && self.rng.chance(30) {
-                    self.start(id);
-                    self.stats.restarts += 1;
-                }
-            }
-            for id in 1..=N {
-                if self.rng.chance(10) {
-                    self.input(id, |r| r.compact().unwrap());
+            for id in 0..N {
+                if self.sim.rng().chance(10) {
+                    self.sim.command(id, Cmd::Compact);
                 }
             }
         }
-        if self.rng.chance(300) {
+        if self.sim.rng().chance(300) {
             if let Some(l) = self.leader() {
-                let cmd = self.random_command();
-                self.input(l, |r| r.propose(&cmd).unwrap());
+                let cmd = random_command(&mut self.sim);
+                self.sim.command(l, Cmd::Propose(cmd));
             }
         }
-        while let Some(e) = self.in_flight.first_entry() {
-            if e.key().0 > self.now {
-                break;
-            }
-            let m = e.remove();
-            self.input(m.to, |r| r.step(Input::Message(m)).unwrap());
-        }
-        for id in 1..=N {
-            self.input(id, |r| r.step(Input::Tick).unwrap());
-        }
+        self.sim.step();
     }
 
     /// Heal, then run until every replica has applied the leader's commit
     /// index and holds the same store.
     fn converge(&mut self) {
-        self.drop = 0;
-        for id in 1..=N {
-            if self.live(id).is_none() {
-                self.start(id);
-            }
+        self.sim.faults = Faults::NONE;
+        self.sim.heal();
+        for id in 0..N {
+            self.sim.restart(id);
         }
         for _ in 0..3000 {
             self.step(false);
             let Some(l) = self.leader() else { continue };
-            let commit = self.live(l).unwrap().node().commit();
-            let rs: Vec<_> = (1..=N).map(|id| self.live(id).unwrap()).collect();
+            let commit = self.sim.node(l).replica.node().commit();
+            let rs: Vec<_> = self.sim.nodes().iter().map(|n| &n.replica).collect();
             if commit > 0
                 && rs.iter().all(|r| r.applied() == commit)
                 && rs.iter().all(|r| r.store() == rs[0].store())
@@ -268,6 +279,10 @@ impl Cluster {
             }
         }
         panic!("no convergence after healing");
+    }
+
+    fn store_image(&self, id: NodeId) -> Vec<u8> {
+        self.sim.node(id).replica.store().to_bytes()
     }
 }
 
@@ -281,7 +296,9 @@ fn run_on(seed: u64, dir: Option<&std::path::Path>) -> Cluster {
         c.step(true);
     }
     c.converge();
-    c.stats.leaders = c.terms_led.len();
+    c.stats.leaders = c.shared.borrow().terms_led.len();
+    c.stats.snapshots_installed = c.shared.borrow().snapshots_installed;
+    c.stats.restarts = c.sim.stats().restarts as usize;
     c
 }
 
@@ -292,11 +309,11 @@ fn three_replicas_converge_across_200_seeds_with_leader_loss() {
     for seed in 0..200 {
         let c =
             std::panic::catch_unwind(|| run(seed)).unwrap_or_else(|_| panic!("seed {seed} failed"));
-        let s = c.live(1).unwrap().store();
+        let s = c.sim.node(0).replica.store();
         // Snapshot images encode the full state, so equal bytes = equal state.
         let img = s.to_bytes();
-        for id in 2..=N {
-            assert_eq!(c.live(id).unwrap().store().to_bytes(), img, "seed {seed}");
+        for id in 1..N {
+            assert_eq!(c.store_image(id), img, "seed {seed}");
         }
         assert!(
             c.stats.leader_losses > 0 && c.stats.leaders > 1,
@@ -319,7 +336,7 @@ fn three_replicas_converge_across_200_seeds_with_leader_loss() {
 
 #[test]
 fn same_seed_same_state() {
-    let img = |seed| run(seed).live(1).unwrap().store().to_bytes();
+    let img = |seed| run(seed).store_image(0);
     assert_eq!(img(7), img(7));
     assert_ne!(img(7), img(8));
 }
@@ -334,9 +351,9 @@ fn three_file_wal_replicas_converge() {
         std::fs::create_dir_all(&dir).unwrap();
         let c = std::panic::catch_unwind(|| run_on(seed, Some(&dir)))
             .unwrap_or_else(|_| panic!("seed {seed} failed"));
-        let img = c.live(1).unwrap().store().to_bytes();
-        for id in 2..=N {
-            assert_eq!(c.live(id).unwrap().store().to_bytes(), img, "seed {seed}");
+        let img = c.store_image(0);
+        for id in 1..N {
+            assert_eq!(c.store_image(id), img, "seed {seed}");
         }
         assert!(
             c.stats.leader_losses > 0 && c.stats.leaders > 1,
@@ -347,7 +364,7 @@ fn three_file_wal_replicas_converge() {
         for id in 1..=N {
             assert!(dir.join(format!("node{id}.wal")).exists(), "seed {seed}");
         }
-        revisions += c.live(1).unwrap().store().current_revision();
+        revisions += c.sim.node(0).replica.store().current_revision();
         total.snapshots_installed += c.stats.snapshots_installed;
         total.restarts += c.stats.restarts;
         drop(c);
