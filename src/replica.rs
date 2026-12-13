@@ -318,8 +318,9 @@ impl<W: Wal, A: AuditSegment> Replica<W, A> {
         let (store, applied) = match &snap {
             Some(s) => {
                 let (store, archived) = decode_image(&s.data)?;
-                // A crash between saving a snapshot and archiving its records leaves the
-                // segment short; the image is the source of the missing records.
+                // The segment can be shorter than the snapshot's archive (for example a
+                // segment file lost or replaced while the WAL survived); the image is the
+                // source of the missing records.
                 merge_archived(&mut audit, &archived)?;
                 (store, s.index)
             }
@@ -447,7 +448,8 @@ fn decode_image(data: &[u8]) -> io::Result<(Store, Vec<AuditRecord>)> {
     Ok((store, archived))
 }
 
-/// Append the records of `archived` above the segment's last revision.
+/// Append the records of `archived` above the segment's last revision. Both sides are in
+/// revision order: every writer of a segment only appends above its last revision.
 fn merge_archived<A: AuditSegment>(audit: &mut A, archived: &[AuditRecord]) -> io::Result<()> {
     let last = audit.records().last().map_or(0, |r| r.revision);
     let from = archived.partition_point(|r| r.revision <= last);
@@ -774,5 +776,16 @@ mod tests {
         rs.insert(fi, Replica::open_with_audit(cfg(cut), wal, audit).unwrap());
         pump(&mut rs, None, 30);
         assert_eq!(rs[fi].audit(&q), want);
+
+        // Restart with a lost segment: the snapshot image restores the archive, once.
+        let (wal, _) = rs.remove(fi).into_parts();
+        let r = Replica::open_with_audit(cfg(cut), wal, MemAudit::default()).unwrap();
+        assert_eq!(r.audit(&q), want);
+        let (wal, audit) = r.into_parts();
+        assert_eq!(audit.records().len(), 4, "revisions 1..=4 archived once");
+        // Reopening again with that segment does not duplicate anything.
+        let r = Replica::open_with_audit(cfg(cut), wal, audit).unwrap();
+        assert_eq!(r.audit(&q), want);
+        assert_eq!(r.into_parts().1.records().len(), 4);
     }
 }
