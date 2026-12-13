@@ -822,4 +822,59 @@ mod tests {
         assert_eq!(r.audit(&q), want);
         assert_eq!(r.into_parts().1.records().len(), 4);
     }
+
+    #[test]
+    fn txn_proposed_through_raft_applies_identically_on_all_replicas() {
+        let cfg = |id| Config {
+            id,
+            voters: vec![1, 2, 3],
+            election_ticks: 10,
+            heartbeat_ticks: 2,
+            seed: id,
+        };
+        let mut rs: Vec<Node3> = (1..=3)
+            .map(|id| Replica::open(cfg(id), MemWal::default()).unwrap())
+            .collect();
+        pump(&mut rs, None, 60);
+        let leader = rs
+            .iter()
+            .position(|r| r.node().role() == fleetr_raft::Role::Leader)
+            .expect("a leader");
+        let op = |key: &str, exp, value: Option<&str>| crate::TxnOp {
+            key: key.into(),
+            expected_mod_rev: exp,
+            value: value.map(|v| v.into()),
+        };
+        let propose = |rs: &mut [Node3], cmd: Command| {
+            rs[leader].propose(&cmd).unwrap();
+            pump(rs, None, 5);
+        };
+        propose(
+            &mut rs,
+            Command::Put {
+                key: b"node".to_vec(),
+                value: b"v1".to_vec(),
+            },
+        );
+        propose(
+            &mut rs,
+            Command::Txn {
+                ops: vec![op("pod", 0, Some("bound")), op("node", 1, Some("v2"))],
+            },
+        );
+        // A stale Txn is rejected identically on every replica and changes nothing.
+        propose(
+            &mut rs,
+            Command::Txn {
+                ops: vec![op("pod", 0, Some("again")), op("node", 1, Some("v3"))],
+            },
+        );
+        for r in &rs {
+            let st = r.store();
+            assert_eq!(st.current_revision(), 2, "node {}", r.node().id());
+            assert_eq!(st.get(b"pod", None).unwrap().unwrap().mod_rev, 2);
+            assert_eq!(st.get(b"node", None).unwrap().unwrap().mod_rev, 2);
+        }
+        assert!(rs.iter().all(|r| r.store() == rs[0].store()));
+    }
 }

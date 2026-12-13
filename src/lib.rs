@@ -46,6 +46,13 @@ pub enum Command {
         expected_mod_rev: Revision,
         value: Option<Value>,
     },
+    /// Several [`TxnOp`]s applied atomically: every `expected_mod_rev` is checked first and,
+    /// if all hold, every changed key is written in one revision. On a mismatch nothing is
+    /// written and the first mismatching op (in order) reports [`Error::CasConflict`].
+    /// Keys must be distinct; [`Command::decode`] rejects duplicates.
+    Txn {
+        ops: Vec<TxnOp>,
+    },
     /// Drop history older than `rev`. Reads below `rev` then fail with `Compacted`.
     Compact {
         rev: Revision,
@@ -64,6 +71,14 @@ pub enum Command {
         reason: Option<String>,
         cmd: Box<Command>,
     },
+}
+
+/// One compare-and-swap inside a [`Command::Txn`]; same meaning as [`Command::Cas`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TxnOp {
+    pub key: Key,
+    pub expected_mod_rev: Revision,
+    pub value: Option<Value>,
 }
 
 /// Who wrote a revision and why.
@@ -96,6 +111,15 @@ impl Command {
             Command::Compact { rev } => {
                 w.u8(3);
                 w.u64(*rev);
+            }
+            Command::Txn { ops } => {
+                w.u8(6);
+                w.u64(ops.len() as u64);
+                for op in ops {
+                    w.bytes(&op.key);
+                    w.u64(op.expected_mod_rev);
+                    w.opt_bytes(op.value.as_deref());
+                }
             }
             Command::Stamped { at_ms, cmd } => {
                 w.u8(4);
@@ -158,10 +182,30 @@ impl Command {
                 value: r.opt_bytes()?,
             },
             3 => Command::Compact { rev: r.u64()? },
+            6 => {
+                let mut ops: Vec<TxnOp> = Vec::new();
+                for _ in 0..r.u64()? {
+                    ops.push(TxnOp {
+                        key: r.bytes()?,
+                        expected_mod_rev: r.u64()?,
+                        value: r.opt_bytes()?,
+                    });
+                }
+                if has_duplicate_keys(&ops) {
+                    return None;
+                }
+                Command::Txn { ops }
+            }
             _ => return None,
         };
         Some(cmd)
     }
+}
+
+fn has_duplicate_keys(ops: &[TxnOp]) -> bool {
+    let mut keys: Vec<&Key> = ops.iter().map(|o| &o.key).collect();
+    keys.sort();
+    keys.windows(2).any(|w| w[0] == w[1])
 }
 
 /// How much history to keep readable. Hosts turn it into a compaction with
@@ -207,7 +251,8 @@ pub struct Store {
     by_time: BTreeMap<u64, Revision>,
     /// Audit record of every write revision >= `compacted`; older ones live in the host's
     /// [`AuditSegment`].
-    audit: BTreeMap<Revision, AuditRecord>,
+    /// Keyed by `(revision, key)`: a [`Command::Txn`] writes several keys in one revision.
+    audit: BTreeMap<(Revision, Key), AuditRecord>,
 }
 
 impl Store {
@@ -262,6 +307,35 @@ impl Store {
                     return Ok(self.current);
                 }
                 Ok(self.write(key, value, by))
+            }
+            Command::Txn { ops } => {
+                // shortcut: a duplicate-key Txn is a deterministic no-op because adding an
+                // `Error` variant would break fleetr-api's exhaustive `From<StoreError>`;
+                // `decode` already rejects it. Add `Error::DuplicateKey` once api handles it.
+                if has_duplicate_keys(&ops) {
+                    return Ok(self.current);
+                }
+                for op in &ops {
+                    let actual = self.latest(&op.key, self.current).map_or(0, |(r, _)| r);
+                    if actual != op.expected_mod_rev {
+                        return Err(Error::CasConflict { actual });
+                    }
+                }
+                // Like Cas: deleting an absent key is a no-op and writes no record.
+                let changes: Vec<(Key, Option<Value>)> = ops
+                    .into_iter()
+                    .filter(|op| !(op.expected_mod_rev == 0 && op.value.is_none()))
+                    .map(|op| (op.key, op.value))
+                    .collect();
+                if changes.is_empty() {
+                    return Ok(self.current);
+                }
+                self.current += 1;
+                for (key, value) in changes {
+                    self.record(key, value, by);
+                }
+                self.by_time.insert(self.now_ms, self.current);
+                Ok(self.current)
             }
             Command::Compact { rev } => {
                 self.compact(rev)?;
@@ -337,7 +411,10 @@ impl Store {
             _ => return Vec::new(),
         };
         self.audit
-            .range(last_archived.saturating_add(1)..rev.max(last_archived.saturating_add(1)))
+            .range(
+                (last_archived.saturating_add(1), Key::new())
+                    ..(rev.max(last_archived.saturating_add(1)), Key::new()),
+            )
             .map(|(_, r)| r.clone())
             .collect()
     }
@@ -423,7 +500,7 @@ impl Store {
         }
         for _ in 0..r.u64()? {
             let rec = AuditRecord::read(&mut r)?;
-            s.audit.insert(rec.revision, rec);
+            s.audit.insert((rec.revision, rec.key.clone()), rec);
         }
         r.end()?;
         Some(s)
@@ -431,6 +508,13 @@ impl Store {
 
     fn write(&mut self, key: Key, value: Option<Value>, by: &By) -> Revision {
         self.current += 1;
+        self.record(key, value, by);
+        self.by_time.insert(self.now_ms, self.current);
+        self.current
+    }
+
+    /// Store one key's version and audit record at the (already advanced) current revision.
+    fn record(&mut self, key: Key, value: Option<Value>, by: &By) {
         let rec = AuditRecord {
             revision: self.current,
             key: key.clone(),
@@ -443,10 +527,8 @@ impl Store {
             reason: by.1.clone(),
             time_ms: self.now_ms,
         };
-        self.audit.insert(self.current, rec);
+        self.audit.insert((self.current, rec.key.clone()), rec);
         self.data.insert((key, self.current), value);
-        self.by_time.insert(self.now_ms, self.current);
-        self.current
     }
 
     /// Latest live version of `key` at or below `rev`.
@@ -505,7 +587,7 @@ impl Store {
             self.data.remove(&k);
         }
         self.by_time.retain(|_, r| *r >= rev);
-        self.audit = self.audit.split_off(&rev);
+        self.audit = self.audit.split_off(&(rev, Key::new()));
         self.compacted = rev;
         Ok(())
     }
@@ -946,6 +1028,7 @@ mod tests {
                     Command::Stamped { .. } | Command::Audited { .. } => {
                         unreachable!("wrapped below")
                     }
+                    Command::Txn { .. } => unreachable!("covered by the txn_* tests"),
                 };
                 // Half the commands are stamped; stamps sometimes go backwards (clamped).
                 let cmd = if rng.next(2) == 0 {
@@ -1067,5 +1150,229 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn op(key: &str, expected_mod_rev: Revision, value: Option<&str>) -> TxnOp {
+        TxnOp {
+            key: key.into(),
+            expected_mod_rev,
+            value: value.map(|v| v.into()),
+        }
+    }
+
+    #[test]
+    fn txn_with_a_stale_expectation_writes_nothing() {
+        let mut s = Store::new();
+        put(&mut s, "a", "1"); // rev 1
+        put(&mut s, "b", "1"); // rev 2
+        let before = s.clone();
+        // First op holds, second is stale (b is at 2), third is also stale: the first
+        // mismatch in order is reported.
+        let txn = Command::Txn {
+            ops: vec![
+                op("a", 1, Some("2")),
+                op("b", 1, Some("2")),
+                op("c", 9, Some("2")),
+            ],
+        };
+        assert_eq!(s.apply(txn), Err(Error::CasConflict { actual: 2 }));
+        assert_eq!(s, before, "no revision, version or audit record consumed");
+        assert_eq!(s.current_revision(), 2);
+        assert_eq!(val(&s, "a", None).as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn txn_gives_every_key_the_same_mod_rev_and_one_audit_record_each() {
+        let mut s = Store::new();
+        put(&mut s, "a", "1"); // 1
+        put(&mut s, "gone", "1"); // 2
+        let txn = Command::Audited {
+            actor: "sched".into(),
+            reason: Some("bind".into()),
+            cmd: Box::new(Command::Stamped {
+                at_ms: 50,
+                cmd: Box::new(Command::Txn {
+                    ops: vec![
+                        op("pod", 0, Some("bound")),
+                        op("a", 1, Some("2")),
+                        op("gone", 2, None),
+                        op("absent", 0, None), // no-op delete: no version, no record
+                    ],
+                }),
+            }),
+        };
+        assert_eq!(s.apply(txn), Ok(3));
+        assert_eq!(s.current_revision(), 3);
+        for k in ["pod", "a", "gone"] {
+            let v = s.get(k.as_bytes(), None).unwrap();
+            assert_eq!(v.map(|kv| kv.mod_rev), (k != "gone").then_some(3), "{k}");
+        }
+        assert_eq!(s.get(b"absent", Some(3)).unwrap(), None);
+        // Time travel sees the whole txn or none of it.
+        assert_eq!(val(&s, "pod", Some(2)), None);
+        assert_eq!(val(&s, "a", Some(2)).as_deref(), Some("1"));
+        assert_eq!(s.revision_at_time(50), Ok(3));
+        let recs = s.audit(&[], &AuditQuery::default());
+        let at3: Vec<_> = recs
+            .iter()
+            .filter(|r| r.revision == 3)
+            .map(|r| (r.key.clone(), r.op, r.actor.clone(), r.time_ms))
+            .collect();
+        assert_eq!(
+            at3,
+            vec![
+                (b"a".to_vec(), AuditOp::Put, "sched".into(), 50),
+                (b"gone".to_vec(), AuditOp::Delete, "sched".into(), 50),
+                (b"pod".to_vec(), AuditOp::Put, "sched".into(), 50),
+            ]
+        );
+    }
+
+    #[test]
+    fn txn_of_only_noops_or_no_ops_consumes_no_revision() {
+        let mut s = Store::new();
+        put(&mut s, "a", "1");
+        assert_eq!(s.apply(Command::Txn { ops: vec![] }), Ok(1));
+        let del = Command::Txn {
+            ops: vec![op("zz", 0, None)],
+        };
+        assert_eq!(s.apply(del), Ok(1));
+        assert_eq!(s.audit(&[], &AuditQuery::default()).len(), 1);
+    }
+
+    #[test]
+    fn txn_rejects_duplicate_keys_in_decode_and_apply() {
+        let dup = Command::Txn {
+            ops: vec![op("a", 0, Some("1")), op("a", 0, Some("2"))],
+        };
+        assert_eq!(Command::decode(&dup.encode()), None);
+        let mut s = Store::new();
+        assert_eq!(s.apply(dup), Ok(0));
+        assert_eq!(s, Store::new(), "a duplicate-key Txn changes nothing");
+        // Distinct keys still decode.
+        let ok = Command::Txn {
+            ops: vec![op("a", 0, Some("1")), op("b", 0, None)],
+        };
+        assert_eq!(Command::decode(&ok.encode()), Some(ok));
+    }
+
+    #[test]
+    fn txn_encode_round_trips_wrapped_and_rejects_garbage() {
+        let txn = Command::Txn {
+            ops: vec![op("a", 3, Some("x")), op("b", 0, None)],
+        };
+        let wrapped = Command::Audited {
+            actor: "u".into(),
+            reason: None,
+            cmd: Box::new(Command::Stamped {
+                at_ms: 7,
+                cmd: Box::new(txn.clone()),
+            }),
+        };
+        for c in [txn.clone(), wrapped] {
+            assert_eq!(Command::decode(&c.encode()), Some(c));
+        }
+        // Truncated, trailing bytes, and an op count larger than the payload.
+        let b = txn.encode();
+        assert_eq!(Command::decode(&b[..b.len() - 1]), None);
+        assert_eq!(Command::decode(&[b.clone(), vec![0]].concat()), None);
+        let mut huge = vec![6];
+        huge.extend_from_slice(&u64::MAX.to_be_bytes());
+        assert_eq!(Command::decode(&huge), None);
+        // A Txn cannot wrap another command, and Stamped cannot nest inside it.
+        assert_eq!(Command::decode(&[4, 0, 0, 0, 0, 0, 0, 0, 1, 4]), None);
+    }
+
+    #[test]
+    fn snapshot_after_a_txn_restores_equal_state_and_audit_survives_compaction() {
+        let mut s = Store::new();
+        put(&mut s, "a", "1");
+        s.apply(Command::Audited {
+            actor: "u".into(),
+            reason: None,
+            cmd: Box::new(Command::Txn {
+                ops: vec![op("a", 1, Some("2")), op("b", 0, Some("1"))],
+            }),
+        })
+        .unwrap(); // rev 2: two keys
+        put(&mut s, "c", "1"); // 3
+        let restored = Store::from_bytes(&s.to_bytes()).unwrap();
+        assert_eq!(restored, s);
+        assert_eq!(restored.audit(&[], &AuditQuery::default()).len(), 4);
+
+        // Archive what a compaction to rev 3 drops: both records of rev 2 must be kept.
+        let compact = Command::Compact { rev: 3 };
+        let archived = s.audit_to_archive(&compact, 0);
+        assert_eq!(archived.iter().filter(|r| r.revision == 2).count(), 2);
+        let before = s.audit(&archived, &AuditQuery::default());
+        s.apply(compact).unwrap();
+        assert_eq!(s.audit(&archived, &AuditQuery::default()), before);
+        assert_eq!(Store::from_bytes(&s.to_bytes()).unwrap(), s);
+    }
+
+    #[test]
+    fn txn_matches_sequential_semantics_on_random_runs() {
+        // Model: a Txn equals "check all, then apply each op" on a plain map.
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move |n: u64| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng % n
+        };
+        let mut s = Store::new();
+        let mut model: BTreeMap<String, (Revision, String)> = BTreeMap::new();
+        let mut rev = 0;
+        for _ in 0..500 {
+            let mut ops = Vec::new();
+            for k in ["a", "b", "c", "d"] {
+                if next(2) == 0 {
+                    continue;
+                }
+                let cur = model.get(k).map_or(0, |(r, _)| *r);
+                let exp = if next(4) == 0 { cur + 1 } else { cur };
+                let value = (next(3) != 0).then(|| format!("v{}", next(100)));
+                ops.push(op(k, exp, value.as_deref()));
+            }
+            let ok = ops.iter().all(|o| {
+                model
+                    .get(&String::from_utf8(o.key.clone()).unwrap())
+                    .map_or(0, |(r, _)| *r)
+                    == o.expected_mod_rev
+            });
+            let changed = ops
+                .iter()
+                .any(|o| !(o.expected_mod_rev == 0 && o.value.is_none()));
+            let got = s.apply(Command::Txn { ops: ops.clone() });
+            if !ok {
+                assert!(matches!(got, Err(Error::CasConflict { .. })));
+                continue;
+            }
+            if changed {
+                rev += 1;
+            }
+            assert_eq!(got, Ok(rev));
+            for o in &ops {
+                let k = String::from_utf8(o.key.clone()).unwrap();
+                match (&o.value, o.expected_mod_rev == 0) {
+                    (None, true) => {}
+                    (None, false) => {
+                        model.remove(&k);
+                    }
+                    (Some(v), _) => {
+                        model.insert(k, (rev, String::from_utf8(v.clone()).unwrap()));
+                    }
+                }
+            }
+            for k in ["a", "b", "c", "d"] {
+                let want = model.get(k).map(|(r, v)| (*r, v.clone()));
+                let have = s
+                    .get(k.as_bytes(), None)
+                    .unwrap()
+                    .map(|kv| (kv.mod_rev, String::from_utf8(kv.value).unwrap()));
+                assert_eq!(have, want, "key {k}");
+            }
+        }
+        assert_eq!(s.current_revision(), rev);
     }
 }
