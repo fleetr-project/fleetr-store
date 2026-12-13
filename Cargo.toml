@@ -7,3 +7,6 @@ publish = false
 
 [dependencies]
 fleetr-raft = { git = "https://github.com/fleetr-project/fleetr-raft", branch = "main" }
+
+[dev-dependencies]
+fleetr-sim = { git = "https://github.com/fleetr-project/fleetr-sim", branch = "main" }
