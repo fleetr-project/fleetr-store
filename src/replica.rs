@@ -586,6 +586,40 @@ mod tests {
     }
 
     #[test]
+    fn file_wal_persists_hard_state_across_reopen() {
+        let hs = |term, voted_for| HardState { term, voted_for };
+        let p = tmp_path("hard-state");
+        let mut w = FileWal::open(&p).unwrap();
+        w.save_hard_state(hs(3, Some(2))).unwrap();
+        w.append(&[entry(3, 1, b"a")]).unwrap();
+        drop(w);
+        // The vote must survive a restart, or the node could vote twice in term 3.
+        assert_eq!(FileWal::open(&p).unwrap().load().0, hs(3, Some(2)));
+
+        // The last save wins, including a cleared vote in a newer term.
+        let mut w = FileWal::open(&p).unwrap();
+        w.save_hard_state(hs(4, Some(1))).unwrap();
+        w.save_hard_state(hs(5, None)).unwrap();
+        drop(w);
+        assert_eq!(FileWal::open(&p).unwrap().load().0, hs(5, None));
+
+        // A hard state saved after a snapshot rewrite lands in the rewritten file.
+        let mut w = FileWal::open(&p).unwrap();
+        let snap = Snapshot {
+            index: 1,
+            term: 3,
+            ..Snapshot::default()
+        };
+        w.save_snapshot(&snap).unwrap();
+        w.save_hard_state(hs(6, Some(3))).unwrap();
+        drop(w);
+        let (loaded, s, _) = FileWal::open(&p).unwrap().load();
+        assert_eq!(loaded, hs(6, Some(3)));
+        assert_eq!(s.unwrap().index, 1);
+        fs::remove_file(&p).unwrap();
+    }
+
+    #[test]
     fn single_node_replica_applies_and_recovers_from_wal() {
         let cfg = || Config {
             id: 1,
