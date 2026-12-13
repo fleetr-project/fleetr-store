@@ -3,12 +3,12 @@
 //! store state, and must agree on the result of every applied command.
 //!
 //! shortcut: drives `fleetr_raft::Node`s with its own small network loop
-//! (reusing the raft simulator's seeded `Rng`) because `fleetr_raft::sim::Sim`
-//! has no pluggable state machine; move to fleetr-sim once it can host one.
+//! (seeded by `fleetr_sim::Rng`) because the Raft simulator has no pluggable
+//! state machine; move to the fleetr-sim harness once it can host one.
 
-use fleetr_raft::sim::Rng;
 use fleetr_raft::{Config, Input, Message, NodeId, Role};
 use fleetr_raft::{Entry, HardState, Snapshot};
+use fleetr_sim::Rng;
 use fleetr_store::replica::{FileWal, MemWal, Ready, Replica, Wal};
 use fleetr_store::{Command, Error, Revision};
 use std::collections::BTreeMap;
