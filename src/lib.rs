@@ -19,9 +19,11 @@ use std::collections::BTreeMap;
 
 pub mod audit;
 mod codec;
+pub mod local;
 pub mod replica;
 
 pub use audit::{AuditOp, AuditQuery, AuditRecord, AuditSegment, FileAudit, MemAudit};
+pub use local::AuditedStore;
 
 use codec::{Reader, Writer};
 
