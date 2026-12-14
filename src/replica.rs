@@ -21,7 +21,7 @@
 //! (the segment is already held in memory); ship only the records above the receiver's last
 //! revision, or stream them, once the segment exceeds a few MiB.
 
-use crate::codec::{Reader, Writer};
+use crate::codec::{scan_frames, write_frame, Reader, Writer};
 use crate::{AuditQuery, AuditRecord, AuditSegment, Command, Error, MemAudit, Revision, Store};
 use fleetr_raft::{
     Config, Entry, HardState, Index, Input, Membership, Message, Node, ReadState, Snapshot,
@@ -89,13 +89,18 @@ impl Wal for MemWal {
 /// rewritten (write temp, fsync, rename) on every snapshot so it stays bounded.
 /// The state is mirrored in a [`MemWal`].
 ///
-/// shortcut: records carry a length prefix but no checksum, so only a truncated
-/// tail is detected; add a CRC if torn writes inside a record become a concern.
+/// On disk: an 8-byte magic header, then records framed as
+/// `len: u64 | crc32: u32 | payload` (see [`scan_frames`]). Files from before the
+/// framing (no magic) are rejected with `InvalidData` rather than parsed or
+/// truncated; the project has no deployed WALs to migrate (hypothesis: verify by
+/// checking no cluster predating this change is still in use).
 pub struct FileWal {
     path: PathBuf,
     file: File,
     mem: MemWal,
 }
+
+const WAL_MAGIC: &[u8; 8] = b"FLTRWAL1";
 
 const REC_HS: u8 = 1;
 const REC_SNAP: u8 = 2;
@@ -122,16 +127,30 @@ impl FileWal {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        let mut mem = MemWal::default();
-        let mut r = Reader(&buf);
-        let mut good = 0;
-        while let Some(rec) = r.bytes() {
-            apply_record(&mut mem, &rec)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "corrupt WAL record"))?;
-            good = buf.len() - r.0.len();
+        // An empty file, or one torn inside the magic itself, is a fresh WAL.
+        let fresh = WAL_MAGIC.starts_with(&buf);
+        if !fresh && !buf.starts_with(WAL_MAGIC) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "not a WAL file (missing magic header; old unchecksummed format?)",
+            ));
         }
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let mut mem = MemWal::default();
+        let mut good = if fresh { 0 } else { WAL_MAGIC.len() };
+        if !fresh {
+            let (frames, used) = scan_frames(&buf[good..], "WAL")?;
+            for rec in frames {
+                apply_record(&mut mem, rec).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "corrupt WAL record")
+                })?;
+            }
+            good += used;
+        }
+        let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
         file.set_len(good as u64)?;
+        if good == 0 {
+            file.write_all(WAL_MAGIC)?;
+        }
         file.sync_all()?;
         // fsyncing the file does not make its directory entry durable.
         sync_parent(&path)?;
@@ -146,7 +165,7 @@ impl FileWal {
     fn write(&mut self, recs: &[Vec<u8>]) -> io::Result<()> {
         let mut w = Writer::default();
         for r in recs {
-            w.bytes(r);
+            write_frame(&mut w, r);
         }
         self.file.write_all(&w.0)?;
         self.file.sync_data()
@@ -264,8 +283,8 @@ impl Wal for FileWal {
         self.mem.save_snapshot(s)?;
         let mut recs = vec![hs_record(self.mem.hs), snap_record(s)];
         recs.extend(self.mem.log.iter().map(entry_record));
-        let mut w = Writer::default();
-        recs.iter().for_each(|r| w.bytes(r));
+        let mut w = Writer(WAL_MAGIC.to_vec());
+        recs.iter().for_each(|r| write_frame(&mut w, r));
         let tmp = self.path.with_extension("tmp");
         let mut f = File::create(&tmp)?;
         f.write_all(&w.0)?;
@@ -593,6 +612,132 @@ mod tests {
         assert_eq!(fs::metadata(&p).unwrap().len(), len, "tail truncated");
         reopened.append(&[entry(3, 4, b"d")]).unwrap();
         assert_eq!(FileWal::open(&p).unwrap().load().2.len(), 3);
+    }
+
+    /// Write a WAL of several records; returns the file bytes, the byte offset at which
+    /// each record's frame starts, and the state after every record (index 0 = empty).
+    fn sample_wal(name: &str) -> (PathBuf, Vec<u8>, Vec<usize>, Vec<LoadedState>) {
+        let p = tmp_path(name);
+        let mut w = FileWal::open(&p).unwrap();
+        let mut starts = Vec::new();
+        let mut states = vec![w.load()];
+        let mut step = |w: &mut FileWal, f: &dyn Fn(&mut FileWal)| {
+            starts.push(fs::metadata(&p).unwrap().len() as usize);
+            f(w);
+            states.push(w.load());
+        };
+        step(&mut w, &|w| {
+            w.save_hard_state(HardState {
+                term: 2,
+                voted_for: Some(1),
+            })
+            .unwrap()
+        });
+        step(&mut w, &|w| w.append(&[entry(2, 1, b"aaaa")]).unwrap());
+        step(&mut w, &|w| w.append(&[entry(2, 2, b"bbbb")]).unwrap());
+        step(&mut w, &|w| {
+            w.save_hard_state(HardState {
+                term: 3,
+                voted_for: None,
+            })
+            .unwrap()
+        });
+        step(&mut w, &|w| w.append(&[entry(3, 3, b"cccc")]).unwrap());
+        drop(w);
+        (p.clone(), fs::read(&p).unwrap(), starts, states)
+    }
+
+    type LoadedState = (HardState, Option<Snapshot>, Vec<Entry>);
+
+    fn open_err_kind(p: &Path) -> Option<io::ErrorKind> {
+        FileWal::open(p).err().map(|e| e.kind())
+    }
+
+    #[test]
+    fn file_wal_payload_corruption_in_a_middle_record_is_an_error_not_a_truncation() {
+        let (p, bytes, starts, _) = sample_wal("wal-flip-payload");
+        let mut bad = bytes.clone();
+        // A payload byte of record 2 (an entry), with valid records after it.
+        bad[starts[2] + 12 + 3] ^= 0x40;
+        fs::write(&p, &bad).unwrap();
+        assert_eq!(open_err_kind(&p), Some(io::ErrorKind::InvalidData));
+        assert_eq!(fs::read(&p).unwrap(), bad, "file must not be truncated");
+    }
+
+    #[test]
+    fn file_wal_length_corruption_overrunning_into_later_records_is_an_error() {
+        let (p, bytes, starts, _) = sample_wal("wal-flip-len");
+        let mut bad = bytes.clone();
+        // Low byte of the u64 length of record 1: claims a longer record that still
+        // ends inside the file, swallowing the records after it.
+        bad[starts[1] + 7] ^= 0x05;
+        fs::write(&p, &bad).unwrap();
+        assert_eq!(open_err_kind(&p), Some(io::ErrorKind::InvalidData));
+        assert_eq!(fs::read(&p).unwrap(), bad, "file must not be truncated");
+        // Length shrunk below the real size: the next frame starts mid-payload.
+        let mut bad = bytes;
+        bad[starts[1] + 7] ^= 0x01;
+        fs::write(&p, &bad).unwrap();
+        assert_eq!(open_err_kind(&p), Some(io::ErrorKind::InvalidData));
+    }
+
+    #[test]
+    fn file_wal_torn_or_corrupt_final_record_is_truncated_and_earlier_state_kept() {
+        let (p, bytes, starts, states) = sample_wal("wal-torn");
+        let last = *starts.last().unwrap();
+        // Cut inside the last (entry) record, and corrupt only its payload.
+        let mut cut = bytes.clone();
+        cut.truncate(last + 15);
+        let mut flipped = bytes.clone();
+        *flipped.last_mut().unwrap() ^= 0xFF;
+        for img in [cut, flipped] {
+            fs::write(&p, &img).unwrap();
+            let w = FileWal::open(&p).unwrap();
+            assert_eq!(w.load(), states[states.len() - 2]);
+            assert_eq!(fs::metadata(&p).unwrap().len() as usize, last);
+        }
+        // Same with a HardState record as the torn tail, after valid entries.
+        let mut hs_tail = bytes[..starts[4]].to_vec();
+        hs_tail.truncate(starts[3] + 14);
+        fs::write(&p, &hs_tail).unwrap();
+        let w = FileWal::open(&p).unwrap();
+        assert_eq!(w.load(), states[3]);
+        assert_eq!(fs::metadata(&p).unwrap().len() as usize, starts[3]);
+    }
+
+    #[test]
+    fn file_wal_rejects_an_old_format_file_without_touching_it() {
+        let p = tmp_path("wal-old-format");
+        // Old framing: `len: u64 | payload`, no magic, no CRC.
+        let mut w = Writer::default();
+        w.bytes(&hs_record(HardState {
+            term: 9,
+            voted_for: Some(4),
+        }));
+        fs::write(&p, &w.0).unwrap();
+        assert_eq!(open_err_kind(&p), Some(io::ErrorKind::InvalidData));
+        assert_eq!(fs::read(&p).unwrap(), w.0);
+        // A file torn inside the magic is a fresh WAL.
+        fs::write(&p, &WAL_MAGIC[..3]).unwrap();
+        FileWal::open(&p).unwrap();
+        assert_eq!(fs::read(&p).unwrap(), WAL_MAGIC);
+    }
+
+    #[test]
+    fn file_wal_byte_flip_sweep_never_drops_a_record_and_keeps_a_later_one() {
+        let (p, bytes, _, states) = sample_wal("wal-sweep");
+        for off in 0..bytes.len() {
+            let mut bad = bytes.clone();
+            bad[off] ^= 0x10;
+            fs::write(&p, &bad).unwrap();
+            if let Ok(w) = FileWal::open(&p) {
+                // The state after reopening is the state after some prefix of the writes.
+                assert!(
+                    states.contains(&w.load()),
+                    "flip at {off} produced a state that is not a prefix"
+                );
+            }
+        }
     }
 
     #[test]

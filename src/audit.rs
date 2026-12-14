@@ -7,7 +7,7 @@
 //!
 //! [`Store`]: crate::Store
 
-use crate::codec::{crc32, Reader, Writer};
+use crate::codec::{scan_frames, write_frame, Reader, Writer};
 use crate::{Key, Revision};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -133,29 +133,17 @@ impl FileAudit {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        let mut mem = Vec::new();
-        let mut pos = 0;
-        while pos < buf.len() {
-            let rest = &buf[pos..];
-            match read_frame(rest) {
-                Some((rec, used)) => {
-                    mem.push(rec);
-                    pos += used;
-                }
-                None => {
-                    let claimed = rest
-                        .get(..8)
-                        .map(|b| u64::from_be_bytes(b.try_into().unwrap()));
-                    if claimed.is_some_and(|n| n.saturating_add(12) < rest.len() as u64) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "corrupt audit record",
-                        ));
-                    }
-                    break;
-                }
-            }
-        }
+        let (frames, pos) = scan_frames(&buf, "audit")?;
+        let mem = frames
+            .into_iter()
+            .map(|payload| {
+                let mut pr = Reader(payload);
+                let rec = AuditRecord::read(&mut pr).filter(|_| pr.end().is_some());
+                rec.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "corrupt audit record")
+                })
+            })
+            .collect::<io::Result<Vec<_>>>()?;
         let file = OpenOptions::new().create(true).append(true).open(path)?;
         file.set_len(pos as u64)?;
         file.sync_all()?;
@@ -164,29 +152,13 @@ impl FileAudit {
     }
 }
 
-fn read_frame(b: &[u8]) -> Option<(AuditRecord, usize)> {
-    let mut r = Reader(b);
-    let n = usize::try_from(r.u64()?).ok()?;
-    let crc = r.u32()?;
-    let payload = r.0.get(..n)?;
-    if crc32(payload) != crc {
-        return None;
-    }
-    let mut pr = Reader(payload);
-    let rec = AuditRecord::read(&mut pr)?;
-    pr.end()?;
-    Some((rec, 12 + n))
-}
-
 impl AuditSegment for FileAudit {
     fn append(&mut self, recs: &[AuditRecord]) -> io::Result<()> {
         let mut w = Writer::default();
         for rec in recs {
             let mut p = Writer::default();
             rec.write(&mut p);
-            w.u64(p.0.len() as u64);
-            w.u32(crc32(&p.0));
-            w.0.extend_from_slice(&p.0);
+            write_frame(&mut w, &p.0);
         }
         self.file.write_all(&w.0)?;
         self.file.sync_data()?;
@@ -215,7 +187,7 @@ mod tests {
 
     #[test]
     fn crc32_matches_the_ieee_check_value() {
-        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crate::codec::crc32(b"123456789"), 0xCBF4_3926);
     }
 
     #[test]
