@@ -21,7 +21,7 @@
 //! (the segment is already held in memory); ship only the records above the receiver's last
 //! revision, or stream them, once the segment exceeds a few MiB.
 
-use crate::codec::{scan_frames, write_frame, Reader, Writer};
+use crate::codec::{scan_frames, write_frame, Framing, Reader, Writer};
 use crate::{AuditQuery, AuditRecord, AuditSegment, Command, Error, MemAudit, Revision, Store};
 use fleetr_raft::{
     Config, Entry, HardState, Index, Input, Membership, Message, Node, ReadState, Snapshot,
@@ -90,7 +90,8 @@ impl Wal for MemWal {
 /// The state is mirrored in a [`MemWal`].
 ///
 /// On disk: an 8-byte magic header, then records framed as
-/// `len: u64 | crc32: u32 | payload` (see [`scan_frames`]). Files from before the
+/// `len: u64 | len_crc: u32 | crc32: u32 | payload` (see [`scan_frames`]), the extra
+/// length CRC telling a corrupted length from a torn write. Files from before the
 /// framing (no magic) are rejected with `InvalidData` rather than parsed or
 /// truncated; the project has no deployed WALs to migrate (hypothesis: verify by
 /// checking no cluster predating this change is still in use).
@@ -138,7 +139,7 @@ impl FileWal {
         let mut mem = MemWal::default();
         let mut good = if fresh { 0 } else { WAL_MAGIC.len() };
         if !fresh {
-            let (frames, used) = scan_frames(&buf[good..], "WAL")?;
+            let (frames, used) = scan_frames(&buf[good..], "WAL", Framing::LenChecked)?;
             for rec in frames {
                 apply_record(&mut mem, rec).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "corrupt WAL record")
@@ -165,7 +166,7 @@ impl FileWal {
     fn write(&mut self, recs: &[Vec<u8>]) -> io::Result<()> {
         let mut w = Writer::default();
         for r in recs {
-            write_frame(&mut w, r);
+            write_frame(&mut w, r, Framing::LenChecked);
         }
         self.file.write_all(&w.0)?;
         self.file.sync_data()
@@ -284,7 +285,8 @@ impl Wal for FileWal {
         let mut recs = vec![hs_record(self.mem.hs), snap_record(s)];
         recs.extend(self.mem.log.iter().map(entry_record));
         let mut w = Writer(WAL_MAGIC.to_vec());
-        recs.iter().for_each(|r| write_frame(&mut w, r));
+        recs.iter()
+            .for_each(|r| write_frame(&mut w, r, Framing::LenChecked));
         let tmp = self.path.with_extension("tmp");
         let mut f = File::create(&tmp)?;
         f.write_all(&w.0)?;
@@ -658,7 +660,7 @@ mod tests {
         let (p, bytes, starts, _) = sample_wal("wal-flip-payload");
         let mut bad = bytes.clone();
         // A payload byte of record 2 (an entry), with valid records after it.
-        bad[starts[2] + 12 + 3] ^= 0x40;
+        bad[starts[2] + 16 + 3] ^= 0x40;
         fs::write(&p, &bad).unwrap();
         assert_eq!(open_err_kind(&p), Some(io::ErrorKind::InvalidData));
         assert_eq!(fs::read(&p).unwrap(), bad, "file must not be truncated");
@@ -686,11 +688,14 @@ mod tests {
         let (p, bytes, starts, states) = sample_wal("wal-torn");
         let last = *starts.last().unwrap();
         // Cut inside the last (entry) record, and corrupt only its payload.
-        let mut cut = bytes.clone();
-        cut.truncate(last + 15);
+        // Short header (15 bytes) and complete header with a short payload (20 bytes).
+        let cuts: Vec<Vec<u8>> = [last + 15, last + 20]
+            .iter()
+            .map(|&n| bytes[..n].to_vec())
+            .collect();
         let mut flipped = bytes.clone();
         *flipped.last_mut().unwrap() ^= 0xFF;
-        for img in [cut, flipped] {
+        for img in cuts.into_iter().chain([flipped]) {
             fs::write(&p, &img).unwrap();
             let w = FileWal::open(&p).unwrap();
             assert_eq!(w.load(), states[states.len() - 2]);
@@ -724,18 +729,26 @@ mod tests {
     }
 
     #[test]
-    fn file_wal_byte_flip_sweep_never_drops_a_record_and_keeps_a_later_one() {
-        let (p, bytes, _, states) = sample_wal("wal-sweep");
+    fn file_wal_byte_flip_sweep_detects_every_flip_outside_the_final_record() {
+        let (p, bytes, starts, states) = sample_wal("wal-sweep");
+        let last = *starts.last().unwrap();
         for off in 0..bytes.len() {
-            let mut bad = bytes.clone();
-            bad[off] ^= 0x10;
-            fs::write(&p, &bad).unwrap();
-            if let Ok(w) = FileWal::open(&p) {
-                // The state after reopening is the state after some prefix of the writes.
-                assert!(
-                    states.contains(&w.load()),
-                    "flip at {off} produced a state that is not a prefix"
-                );
+            for mask in [0x01u8, 0x10, 0x80] {
+                let mut bad = bytes.clone();
+                bad[off] ^= mask;
+                fs::write(&p, &bad).unwrap();
+                let got = FileWal::open(&p);
+                if off < last {
+                    // Magic or a record that has valid records after it.
+                    let e = got
+                        .err()
+                        .unwrap_or_else(|| panic!("flip at {off} accepted"));
+                    assert_eq!(e.kind(), io::ErrorKind::InvalidData, "flip at {off}");
+                    assert_eq!(fs::read(&p).unwrap(), bad, "flip at {off} truncated");
+                } else if let Ok(w) = got {
+                    // The final record may look torn, but then only it is dropped.
+                    assert_eq!(w.load(), states[states.len() - 2], "flip at {off}");
+                }
             }
         }
     }

@@ -65,12 +65,31 @@ impl Reader<'_> {
     }
 }
 
-/// Bytes a frame adds in front of its payload: `len: u64 | crc32: u32`.
-const FRAME_HEADER: usize = 12;
+/// Frame layouts. `Plain` is `len: u64 | crc32: u32 | payload`. `LenChecked` is
+/// `len: u64 | len_crc: u32 | crc32: u32 | payload`, where `len_crc` is the CRC of the
+/// 8 length bytes, so a corrupted length is told apart from a torn write.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Framing {
+    Plain,
+    LenChecked,
+}
 
-/// Append `payload` framed as `len: u64 | crc32: u32 | payload`.
-pub(crate) fn write_frame(w: &mut Writer, payload: &[u8]) {
-    w.u64(payload.len() as u64);
+impl Framing {
+    fn header(self) -> usize {
+        match self {
+            Framing::Plain => 12,
+            Framing::LenChecked => 16,
+        }
+    }
+}
+
+/// Append `payload` framed as described by `fr`.
+pub(crate) fn write_frame(w: &mut Writer, payload: &[u8], fr: Framing) {
+    let len = (payload.len() as u64).to_be_bytes();
+    w.0.extend_from_slice(&len);
+    if fr == Framing::LenChecked {
+        w.u32(crc32(&len));
+    }
     w.u32(crc32(payload));
     w.0.extend_from_slice(payload);
 }
@@ -78,49 +97,49 @@ pub(crate) fn write_frame(w: &mut Writer, payload: &[u8]) {
 /// Split `buf` into the payloads of consecutive frames written by [`write_frame`].
 /// Returns the payloads and the length of the valid prefix of `buf`.
 ///
-/// A torn final frame (short header, short payload, or a bad CRC on the frame that
-/// ends exactly at the end of `buf`) is not an error: the valid prefix just ends before
-/// it, and the caller truncates the file there. A bad frame with more data after its
-/// claimed end cannot be a torn write, so it is reported as `InvalidData` and the
-/// caller must not truncate. `what` names the record kind in the error message.
+/// A torn final frame is not an error: the valid prefix just ends before it, and the
+/// caller truncates the file there. Torn means a short header, a short payload, or a bad
+/// payload CRC on the frame that ends exactly at the end of `buf`. Anything a torn write
+/// cannot produce is reported as `InvalidData` and the caller must not truncate: a bad
+/// payload CRC with more data after the frame, and (for `LenChecked`) a complete header
+/// whose length CRC does not match. `what` names the record kind in the error message.
 ///
-/// shortcut: a corrupted length prefix that points past the end of `buf` looks exactly
-/// like a torn write and is truncated; closing that needs a per-record sequence number or
-/// a trailer, to be added if disk corruption (not just crashes) becomes a concern.
+/// A crash can leave a zero-filled tail on some filesystems; under `LenChecked` that is a
+/// complete header with a bad length CRC and is reported as corruption (fail closed).
 pub(crate) fn scan_frames<'a>(
     buf: &'a [u8],
     what: &str,
+    fr: Framing,
 ) -> std::io::Result<(Vec<&'a [u8]>, usize)> {
+    let corrupt = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("corrupt {what} record"),
+        )
+    };
     let mut frames = Vec::new();
     let mut pos = 0;
     while pos < buf.len() {
         let rest = &buf[pos..];
         let mut r = Reader(rest);
-        let frame = (|| {
-            let n = usize::try_from(r.u64()?).ok()?;
-            let crc = r.u32()?;
-            let payload = r.0.get(..n)?;
-            (crc32(payload) == crc).then_some(payload)
-        })();
-        match frame {
-            Some(payload) => {
-                pos += FRAME_HEADER + payload.len();
-                frames.push(payload);
+        let Some(len) = r.u64() else { break };
+        if fr == Framing::LenChecked {
+            let Some(len_crc) = r.u32() else { break };
+            if len_crc != crc32(&len.to_be_bytes()) {
+                return Err(corrupt());
             }
-            None => {
-                let claimed = rest
-                    .get(..8)
-                    .map(|b| u64::from_be_bytes(b.try_into().unwrap()));
-                if claimed
-                    .is_some_and(|n| n.saturating_add(FRAME_HEADER as u64) < rest.len() as u64)
-                {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("corrupt {what} record"),
-                    ));
-                }
-                break;
-            }
+        }
+        let Some(crc) = r.u32() else { break };
+        let Some(payload) = usize::try_from(len).ok().and_then(|n| r.0.get(..n)) else {
+            break;
+        };
+        if crc32(payload) == crc {
+            pos += fr.header() + payload.len();
+            frames.push(payload);
+        } else if fr.header() as u64 + len < rest.len() as u64 {
+            return Err(corrupt());
+        } else {
+            break;
         }
     }
     Ok((frames, pos))
