@@ -159,6 +159,7 @@ impl FileAudit {
         let file = OpenOptions::new().create(true).append(true).open(path)?;
         file.set_len(pos as u64)?;
         file.sync_all()?;
+        crate::replica::sync_parent(path)?;
         Ok(FileAudit { file, mem })
     }
 }
@@ -234,6 +235,19 @@ mod tests {
         assert!(!q(|q| q.revisions = 5..=9));
         assert!(q(|q| q.time_ms = 40..=40));
         assert!(!q(|q| q.time_ms = 0..=39));
+    }
+
+    #[test]
+    fn file_audit_opens_in_a_fresh_nested_dir_and_round_trips_records() {
+        let root = std::env::temp_dir().join(format!("fleetr-audit-nested-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("a").join("b");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("audit");
+        let want = vec![rec(1, "a"), rec(2, "b")];
+        FileAudit::open(&p).unwrap().append(&want).unwrap();
+        assert_eq!(FileAudit::open(&p).unwrap().records(), want);
+        assert!(FileAudit::open(root.join("nope").join("audit")).is_err());
     }
 
     #[test]

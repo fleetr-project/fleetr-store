@@ -101,6 +101,16 @@ const REC_HS: u8 = 1;
 const REC_SNAP: u8 = 2;
 const REC_ENTRY: u8 = 3;
 
+/// fsync the parent directory of `path` so a newly created or renamed
+/// directory entry survives power loss. A bare relative filename (empty
+/// parent) is skipped.
+pub(crate) fn sync_parent(path: &Path) -> io::Result<()> {
+    match path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        Some(dir) => File::open(dir)?.sync_all(),
+        None => Ok(()),
+    }
+}
+
 impl FileWal {
     /// Open or create the WAL at `path`. A truncated final record (a crash
     /// mid-write) is discarded.
@@ -123,6 +133,8 @@ impl FileWal {
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
         file.set_len(good as u64)?;
         file.sync_all()?;
+        // fsyncing the file does not make its directory entry durable.
+        sync_parent(&path)?;
         Ok(FileWal { path, file, mem })
     }
 
@@ -259,9 +271,7 @@ impl Wal for FileWal {
         f.write_all(&w.0)?;
         f.sync_all()?;
         fs::rename(&tmp, &self.path)?;
-        if let Some(dir) = self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            File::open(dir)?.sync_all()?;
-        }
+        sync_parent(&self.path)?;
         self.file = OpenOptions::new().append(true).open(&self.path)?;
         Ok(())
     }
@@ -583,6 +593,36 @@ mod tests {
         assert_eq!(fs::metadata(&p).unwrap().len(), len, "tail truncated");
         reopened.append(&[entry(3, 4, b"d")]).unwrap();
         assert_eq!(FileWal::open(&p).unwrap().load().2.len(), 3);
+    }
+
+    #[test]
+    fn sync_parent_handles_bare_nested_and_missing_parents() {
+        // A bare relative filename has an empty parent and is skipped.
+        sync_parent(Path::new("wal")).unwrap();
+        let nested = tmp_path("sync-parent").with_file_name("sync-parent-dir");
+        fs::create_dir_all(&nested).unwrap();
+        sync_parent(&nested.join("wal")).unwrap();
+        // A failing directory sync must surface, not be swallowed.
+        assert!(sync_parent(&nested.join("missing").join("wal")).is_err());
+    }
+
+    #[test]
+    fn file_wal_opens_in_a_fresh_nested_dir_and_round_trips_hard_state() {
+        let root = tmp_path("nested-wal").with_file_name("nested-wal-root");
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("a").join("b");
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("wal");
+        let hs = HardState {
+            term: 7,
+            voted_for: Some(2),
+        };
+        let mut w = FileWal::open(&p).unwrap();
+        w.save_hard_state(hs).unwrap();
+        drop(w);
+        assert_eq!(FileWal::open(&p).unwrap().load().0, hs);
+        // The parent must exist; open does not create it.
+        assert!(FileWal::open(root.join("nope").join("wal")).is_err());
     }
 
     #[test]
