@@ -1259,6 +1259,8 @@ mod fail_stop_tests {
         *fault.borrow_mut() = Fault::default(); // storage is healthy again
         let before = snapshot_of(r);
         let role = r.node().role();
+        let node_state = |r: &R| (r.node().term(), r.node().last_index(), r.node().commit());
+        let node_before = node_state(r);
         assert!(r.step(Input::Tick).is_err());
         assert!(r.propose(&put("after", "x")).is_err());
         assert!(r.compact().is_err());
@@ -1269,6 +1271,7 @@ mod fail_stop_tests {
         assert_eq!(before.2 .2, after.2 .2, "WAL log changed after poison");
         assert_eq!(before.3, after.3, "audit changed after poison");
         assert_eq!(role, r.node().role());
+        assert_eq!(node_before, node_state(r), "Raft node touched after poison");
     }
 
     /// Reopened from the durable parts, the replica makes progress and keeps `acked`.
@@ -1456,5 +1459,37 @@ mod fail_stop_tests {
         let (disk_hs, _, disk_log) = FileWal::open(&path).unwrap().load();
         assert_eq!((disk_hs, disk_log), (hs, vec![e(1)]));
         fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn file_wal_failed_snapshot_leaves_the_mirror_unchanged() {
+        let dir = std::env::temp_dir().join(format!("fleetr-store-snap-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("wal");
+        let _ = fs::remove_file(&path);
+        let e = |i: u64| Entry {
+            term: 1,
+            index: i,
+            data: vec![i as u8],
+            conf: None,
+        };
+        let mut w = FileWal::open(&path).unwrap();
+        w.append(&[e(1), e(2)]).unwrap();
+        // A directory at the temp path makes `File::create` fail.
+        fs::create_dir_all(path.with_extension("tmp")).unwrap();
+        let snap = Snapshot {
+            index: 2,
+            term: 1,
+            membership: Default::default(),
+            data: vec![],
+        };
+        assert!(w.save_snapshot(&snap).is_err());
+        let (_, mem_snap, mem_log) = w.load();
+        assert!(mem_snap.is_none());
+        assert_eq!(mem_log, vec![e(1), e(2)]);
+        let (_, disk_snap, disk_log) = FileWal::open(&path).unwrap().load();
+        assert!(disk_snap.is_none());
+        assert_eq!(disk_log, vec![e(1), e(2)]);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
