@@ -7,7 +7,7 @@
 //!
 //! [`Store`]: crate::Store
 
-use crate::codec::{scan_frames, write_frame, Reader, Writer};
+use crate::codec::{scan_frames, write_frame, Framing, Reader, Writer};
 use crate::{Key, Revision};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -133,7 +133,7 @@ impl FileAudit {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        let (frames, pos) = scan_frames(&buf, "audit")?;
+        let (frames, pos) = scan_frames(&buf, "audit", Framing::Plain)?;
         let mem = frames
             .into_iter()
             .map(|payload| {
@@ -158,7 +158,7 @@ impl AuditSegment for FileAudit {
         for rec in recs {
             let mut p = Writer::default();
             rec.write(&mut p);
-            write_frame(&mut w, &p.0);
+            write_frame(&mut w, &p.0, Framing::Plain);
         }
         self.file.write_all(&w.0)?;
         self.file.sync_data()?;
