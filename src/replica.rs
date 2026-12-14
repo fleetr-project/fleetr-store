@@ -281,9 +281,12 @@ impl Wal for FileWal {
         self.mem.load()
     }
     fn save_snapshot(&mut self, s: &Snapshot) -> io::Result<()> {
-        self.mem.save_snapshot(s)?;
-        let mut recs = vec![hs_record(self.mem.hs), snap_record(s)];
-        recs.extend(self.mem.log.iter().map(entry_record));
+        // Build the next state on a copy: the mirror must never claim state the file
+        // does not have.
+        let mut next = self.mem.clone();
+        next.save_snapshot(s)?;
+        let mut recs = vec![hs_record(next.hs), snap_record(s)];
+        recs.extend(next.log.iter().map(entry_record));
         let mut w = Writer(WAL_MAGIC.to_vec());
         recs.iter()
             .for_each(|r| write_frame(&mut w, r, Framing::LenChecked));
@@ -292,17 +295,21 @@ impl Wal for FileWal {
         f.write_all(&w.0)?;
         f.sync_all()?;
         fs::rename(&tmp, &self.path)?;
+        // The rename made the new content the file's content, so the mirror follows it
+        // even if the directory sync or the reopen below fails.
+        self.mem = next;
         sync_parent(&self.path)?;
         self.file = OpenOptions::new().append(true).open(&self.path)?;
         Ok(())
     }
     fn save_hard_state(&mut self, hs: HardState) -> io::Result<()> {
-        self.mem.save_hard_state(hs)?;
-        self.write(&[hs_record(hs)])
+        // File first, mirror second: a failed write leaves the mirror unchanged.
+        self.write(&[hs_record(hs)])?;
+        self.mem.save_hard_state(hs)
     }
     fn append(&mut self, entries: &[Entry]) -> io::Result<()> {
-        self.mem.append(entries)?;
-        self.write(&entries.iter().map(entry_record).collect::<Vec<_>>())
+        self.write(&entries.iter().map(entry_record).collect::<Vec<_>>())?;
+        self.mem.append(entries)
     }
 }
 
@@ -330,6 +337,8 @@ pub struct Replica<W: Wal, A: AuditSegment = MemAudit> {
     audit: A,
     /// Highest log index reflected in `store`.
     applied: Index,
+    /// Set by the first IO error from `step`; see [`Replica::step`].
+    failed: bool,
 }
 
 impl<W: Wal> Replica<W> {
@@ -363,6 +372,7 @@ impl<W: Wal, A: AuditSegment> Replica<W, A> {
             wal,
             audit,
             applied,
+            failed: false,
         })
     }
 
@@ -405,7 +415,25 @@ impl<W: Wal, A: AuditSegment> Replica<W, A> {
 
     /// Feed one input to Raft and carry out the host contract: persist, then
     /// return messages, then apply committed entries.
+    ///
+    /// Fail-stop: the Raft node is advanced before anything is persisted, so after an IO
+    /// error the in-memory state may be ahead of what is durable. The first error
+    /// poisons the replica: every later `step`, `propose` and `compact` returns an error
+    /// at once, touching neither the node, the store, the WAL nor the audit segment, and
+    /// emitting no messages. Drop the replica and reopen it from its WAL and audit
+    /// segment ([`Replica::into_parts`], [`Replica::into_wal`]) to recover.
     pub fn step(&mut self, input: Input) -> io::Result<Ready> {
+        if self.failed {
+            return Err(io::Error::other(
+                "replica failed after an IO error; reopen it from its WAL and audit segment",
+            ));
+        }
+        let r = self.step_inner(input);
+        self.failed = r.is_err();
+        r
+    }
+
+    fn step_inner(&mut self, input: Input) -> io::Result<Ready> {
         let out = self.node.step(input);
         let mut ready = Ready {
             proposed: out.proposed,
@@ -436,8 +464,8 @@ impl<W: Wal, A: AuditSegment> Replica<W, A> {
         }
         ready.messages = out.messages;
         for e in out.apply {
-            self.applied = e.index;
             if e.conf.is_some() || e.data.is_empty() {
+                self.applied = e.index;
                 continue;
             }
             // An undecodable payload was not proposed through `propose`; every
@@ -452,6 +480,9 @@ impl<W: Wal, A: AuditSegment> Replica<W, A> {
                 }
                 ready.results.push((e.index, self.store.apply(cmd)));
             }
+            // Only after the entry is reflected in the store (or skipped): a failed audit
+            // append above must not mark it applied.
+            self.applied = e.index;
         }
         ready.reads = out.reads;
         Ok(ready)
@@ -1074,5 +1105,356 @@ mod tests {
             assert_eq!(st.get(b"node", None).unwrap().unwrap().mod_rev, 2);
         }
         assert!(rs.iter().all(|r| r.store() == rs[0].store()));
+    }
+}
+
+#[cfg(test)]
+mod fail_stop_tests {
+    use super::*;
+    use crate::{AuditQuery, Command};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Op {
+        HardState,
+        Append,
+        Snapshot,
+        Audit,
+    }
+
+    /// Fail the `skip`+1-th call of `target` once, then behave normally.
+    #[derive(Default)]
+    struct Fault {
+        target: Option<Op>,
+        skip: usize,
+        fired: bool,
+    }
+
+    type Shared = Rc<RefCell<Fault>>;
+
+    fn arm(f: &Shared, op: Op, skip: usize) {
+        *f.borrow_mut() = Fault {
+            target: Some(op),
+            skip,
+            fired: false,
+        };
+    }
+
+    fn check(f: &Shared, op: Op) -> io::Result<()> {
+        let mut f = f.borrow_mut();
+        if f.target == Some(op) {
+            if f.skip == 0 {
+                f.target = None;
+                f.fired = true;
+                return Err(io::Error::other("injected fault"));
+            }
+            f.skip -= 1;
+        }
+        Ok(())
+    }
+
+    /// A failed call changes nothing durable, like a write that never reached disk.
+    struct FaultyWal {
+        inner: MemWal,
+        fault: Shared,
+    }
+
+    impl Wal for FaultyWal {
+        fn load(&self) -> (HardState, Option<Snapshot>, Vec<Entry>) {
+            self.inner.load()
+        }
+        fn save_snapshot(&mut self, s: &Snapshot) -> io::Result<()> {
+            check(&self.fault, Op::Snapshot)?;
+            self.inner.save_snapshot(s)
+        }
+        fn save_hard_state(&mut self, hs: HardState) -> io::Result<()> {
+            check(&self.fault, Op::HardState)?;
+            self.inner.save_hard_state(hs)
+        }
+        fn append(&mut self, entries: &[Entry]) -> io::Result<()> {
+            check(&self.fault, Op::Append)?;
+            self.inner.append(entries)
+        }
+    }
+
+    struct FaultyAudit {
+        inner: MemAudit,
+        fault: Shared,
+    }
+
+    impl AuditSegment for FaultyAudit {
+        fn append(&mut self, recs: &[AuditRecord]) -> io::Result<()> {
+            check(&self.fault, Op::Audit)?;
+            self.inner.append(recs)
+        }
+        fn records(&self) -> &[AuditRecord] {
+            self.inner.records()
+        }
+    }
+
+    type R = Replica<FaultyWal, FaultyAudit>;
+
+    fn cfg() -> Config {
+        Config {
+            id: 1,
+            voters: vec![1],
+            election_ticks: 3,
+            heartbeat_ticks: 1,
+            seed: 1,
+        }
+    }
+
+    fn open(wal: MemWal, audit: MemAudit, fault: &Shared) -> R {
+        let wal = FaultyWal {
+            inner: wal,
+            fault: fault.clone(),
+        };
+        let audit = FaultyAudit {
+            inner: audit,
+            fault: fault.clone(),
+        };
+        Replica::open_with_audit(cfg(), wal, audit).unwrap()
+    }
+
+    fn reopen(r: R, fault: &Shared) -> R {
+        let (w, a) = r.into_parts();
+        open(w.inner, a.inner, fault)
+    }
+
+    fn put(k: &str, v: &str) -> Command {
+        Command::Put {
+            key: k.into(),
+            value: v.into(),
+        }
+    }
+
+    /// Tick until leader; `Err` as soon as a step fails.
+    fn elect(r: &mut R) -> io::Result<()> {
+        while r.node().role() != fleetr_raft::Role::Leader {
+            r.step(Input::Tick)?;
+        }
+        Ok(())
+    }
+
+    /// Everything a poisoned replica must leave untouched.
+    type Durable = (
+        Store,
+        Index,
+        (HardState, Option<Snapshot>, Vec<Entry>),
+        usize,
+    );
+
+    fn snapshot_of(r: &R) -> Durable {
+        (
+            r.store().clone(),
+            r.applied(),
+            r.wal.load(),
+            r.audit.records().len(),
+        )
+    }
+
+    /// After an error: the replica refuses everything and changes nothing.
+    fn assert_poisoned(r: &mut R, fault: &Shared) {
+        *fault.borrow_mut() = Fault::default(); // storage is healthy again
+        let before = snapshot_of(r);
+        let role = r.node().role();
+        assert!(r.step(Input::Tick).is_err());
+        assert!(r.propose(&put("after", "x")).is_err());
+        assert!(r.compact().is_err());
+        let after = snapshot_of(r);
+        assert!(before.0 == after.0, "store changed after poison");
+        assert_eq!(before.1, after.1, "applied changed after poison");
+        assert_eq!(before.2 .0, after.2 .0, "hard state changed after poison");
+        assert_eq!(before.2 .2, after.2 .2, "WAL log changed after poison");
+        assert_eq!(before.3, after.3, "audit changed after poison");
+        assert_eq!(role, r.node().role());
+    }
+
+    /// Reopened from the durable parts, the replica makes progress and keeps `acked`.
+    fn assert_recovers(r: R, fault: &Shared, acked: &[(&str, &str)]) -> R {
+        let mut r = reopen(r, fault);
+        elect(&mut r).unwrap();
+        let ready = r.propose(&put("marker", "m")).unwrap();
+        assert!(ready.results.iter().all(|(_, res)| res.is_ok()));
+        for (k, v) in acked {
+            let kv = r.store().get(k.as_bytes(), None).unwrap().unwrap();
+            assert_eq!(kv.value, v.as_bytes(), "acknowledged key {k} lost");
+        }
+        assert!(r.store().get(b"marker", None).unwrap().is_some());
+        r
+    }
+
+    fn leader() -> (R, Shared) {
+        let fault = Shared::default();
+        let mut r = open(MemWal::default(), MemAudit::default(), &fault);
+        elect(&mut r).unwrap();
+        for (k, v) in [("a", "1"), ("b", "2"), ("c", "3")] {
+            r.propose(&put(k, v)).unwrap();
+        }
+        (r, fault)
+    }
+
+    const ACKED: [(&str, &str); 3] = [("a", "1"), ("b", "2"), ("c", "3")];
+
+    #[test]
+    fn hard_state_failure_poisons_and_reopen_recovers() {
+        let fault = Shared::default();
+        let mut r = open(MemWal::default(), MemAudit::default(), &fault);
+        arm(&fault, Op::HardState, 0);
+        assert!(elect(&mut r).is_err());
+        assert!(fault.borrow().fired);
+        assert_poisoned(&mut r, &fault);
+        assert_recovers(r, &fault, &[]);
+    }
+
+    #[test]
+    fn append_failure_poisons_and_the_entry_is_not_applied() {
+        let (mut r, fault) = leader();
+        arm(&fault, Op::Append, 0);
+        assert!(r.propose(&put("lost", "x")).is_err());
+        assert_poisoned(&mut r, &fault);
+        let r = assert_recovers(r, &fault, &ACKED);
+        assert!(r.store().get(b"lost", None).unwrap().is_none());
+    }
+
+    #[test]
+    fn snapshot_failure_poisons_and_reopen_recovers() {
+        let (mut r, fault) = leader();
+        arm(&fault, Op::Snapshot, 0);
+        assert!(r.compact().is_err());
+        assert_poisoned(&mut r, &fault);
+        assert_recovers(r, &fault, &ACKED);
+    }
+
+    #[test]
+    fn audit_failure_during_compaction_apply_does_not_mark_the_entry_applied() {
+        let (mut r, fault) = leader();
+        let applied = r.applied();
+        arm(&fault, Op::Audit, 0);
+        assert!(r.propose(&Command::Compact { rev: 3 }).is_err());
+        assert!(fault.borrow().fired);
+        // The Compact entry is durable but must not count as applied.
+        assert_eq!(r.applied(), applied);
+        assert_poisoned(&mut r, &fault);
+        let r = assert_recovers(r, &fault, &[("c", "3")]);
+        // The compaction was re-applied after reopen and the audit history survived it.
+        assert!(r.store().get(b"a", Some(1)).is_err());
+        let revs: Vec<_> = r
+            .audit(&AuditQuery::default())
+            .iter()
+            .map(|a| a.revision)
+            .collect();
+        assert!(revs.starts_with(&[1, 2, 3]), "audit lost: {revs:?}");
+    }
+
+    /// Fail every possible call in turn through a script that elects, writes, compacts
+    /// the log and compacts the store. Whatever call fails, the replica poisons itself and
+    /// a reopen keeps every acknowledged write and can make progress.
+    #[test]
+    fn fault_at_every_call_recovers_with_acknowledged_writes_intact() {
+        let ops = [Op::HardState, Op::Append, Op::Snapshot, Op::Audit];
+        let mut fired_ops = std::collections::BTreeSet::new();
+        for op in [ops[0], ops[1], ops[2], ops[3]] {
+            for nth in 0..40 {
+                let fault = Shared::default();
+                let mut r = open(MemWal::default(), MemAudit::default(), &fault);
+                arm(&fault, op, nth);
+                let mut acked: Vec<(String, String)> = Vec::new();
+                let mut failed = false;
+                let script: Vec<Option<Command>> = vec![
+                    None, // elect
+                    Some(put("k0", "v0")),
+                    Some(put("k1", "v1")),
+                    Some(put("k2", "v2")),
+                    Some(Command::Compact { rev: 2 }),
+                    Some(put("k3", "v3")),
+                ];
+                for (i, cmd) in script.iter().enumerate() {
+                    let res = match cmd {
+                        None => elect(&mut r).map(|_| None),
+                        Some(c) => r.propose(c).map(Some),
+                    };
+                    match res {
+                        Ok(Some(ready)) => {
+                            if let Some(Command::Put { key, value }) = cmd {
+                                if ready.results.iter().all(|(_, x)| x.is_ok()) {
+                                    acked.push((
+                                        String::from_utf8(key.clone()).unwrap(),
+                                        String::from_utf8(value.clone()).unwrap(),
+                                    ));
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
+                            failed = true;
+                            break;
+                        }
+                    }
+                    // Mid-script log compaction exercises the snapshot path.
+                    if i == 3 && r.compact().is_err() {
+                        failed = true;
+                        break;
+                    }
+                }
+                if !failed {
+                    assert!(!fault.borrow().fired);
+                    continue;
+                }
+                assert!(
+                    fault.borrow().fired,
+                    "{op:?}#{nth} failed without injection"
+                );
+                fired_ops.insert(format!("{op:?}"));
+                assert_poisoned(&mut r, &fault);
+                let acked_ref: Vec<(&str, &str)> = acked
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                assert_recovers(r, &fault, &acked_ref);
+            }
+        }
+        // Every kind of failure point was actually reached by the sweep.
+        assert_eq!(fired_ops.len(), 4, "reached only {fired_ops:?}");
+    }
+
+    #[test]
+    fn file_wal_failed_write_leaves_the_mirror_and_the_file_unchanged() {
+        let path = {
+            let dir = std::env::temp_dir().join(format!("fleetr-store-fs-{}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            let p = dir.join("wal");
+            let _ = fs::remove_file(&p);
+            p
+        };
+        let e = |i: u64| Entry {
+            term: 1,
+            index: i,
+            data: vec![i as u8],
+            conf: None,
+        };
+        let mut w = FileWal::open(&path).unwrap();
+        w.append(&[e(1)]).unwrap();
+        let hs = HardState {
+            term: 1,
+            voted_for: Some(1),
+        };
+        w.save_hard_state(hs).unwrap();
+        // A read-only handle makes the next writes fail.
+        w.file = File::open(&path).unwrap();
+        assert!(w.append(&[e(2)]).is_err());
+        assert!(w
+            .save_hard_state(HardState {
+                term: 9,
+                voted_for: None
+            })
+            .is_err());
+        let (mem_hs, _, mem_log) = w.load();
+        assert_eq!(mem_hs, hs);
+        assert_eq!(mem_log, vec![e(1)]);
+        let (disk_hs, _, disk_log) = FileWal::open(&path).unwrap().load();
+        assert_eq!((disk_hs, disk_log), (hs, vec![e(1)]));
+        fs::remove_file(&path).unwrap();
     }
 }
