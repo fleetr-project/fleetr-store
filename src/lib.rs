@@ -227,6 +227,9 @@ pub struct KeyValue {
     pub value: Value,
     /// Revision of the write that produced this value.
     pub mod_rev: Revision,
+    /// Revision of the write that created this key's current incarnation: a put on an absent
+    /// or deleted key starts one, later puts keep it. Always `<= mod_rev`.
+    pub create_rev: Revision,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -239,10 +242,20 @@ pub enum Error {
     CasConflict { actual: Revision },
 }
 
+/// One stored version of a key. `create_rev` lives next to the value so that compaction,
+/// which drops older versions (and tombstones), cannot lose the create revision of a live key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Version {
+    /// `None` = tombstone.
+    value: Option<Value>,
+    /// Revision of the first put of this incarnation (unused for a tombstone).
+    create_rev: Revision,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Store {
     /// `None` value = tombstone.
-    data: BTreeMap<(Key, Revision), Option<Value>>,
+    data: BTreeMap<(Key, Revision), Version>,
     current: Revision,
     compacted: Revision,
     /// Store clock: the latest (clamped) stamp applied, in ms. 0 until the first stamp.
@@ -300,7 +313,7 @@ impl Store {
                 expected_mod_rev,
                 value,
             } => {
-                let actual = self.latest(&key, self.current).map_or(0, |(rev, _)| rev);
+                let actual = self.latest(&key, self.current).map_or(0, |(rev, _, _)| rev);
                 if actual != expected_mod_rev {
                     return Err(Error::CasConflict { actual });
                 }
@@ -318,7 +331,7 @@ impl Store {
                     return Ok(self.current);
                 }
                 for op in &ops {
-                    let actual = self.latest(&op.key, self.current).map_or(0, |(r, _)| r);
+                    let actual = self.latest(&op.key, self.current).map_or(0, |(r, _, _)| r);
                     if actual != op.expected_mod_rev {
                         return Err(Error::CasConflict { actual });
                     }
@@ -349,11 +362,14 @@ impl Store {
     /// Read `key` at `at` (latest when `None`). `Ok(None)` means absent at that revision.
     pub fn get(&self, key: &[u8], at: Option<Revision>) -> Result<Option<KeyValue>, Error> {
         let rev = self.check_rev(at)?;
-        Ok(self.latest(key, rev).map(|(mod_rev, value)| KeyValue {
-            key: key.to_vec(),
-            value: value.clone(),
-            mod_rev,
-        }))
+        Ok(self
+            .latest(key, rev)
+            .map(|(mod_rev, create_rev, value)| KeyValue {
+                key: key.to_vec(),
+                value: value.clone(),
+                mod_rev,
+                create_rev,
+            }))
     }
 
     /// The revision that was current at wall-clock time `at_ms`: the newest revision written
@@ -432,13 +448,22 @@ impl Store {
     ) -> Result<Vec<KeyValue>, Error> {
         let rev = self.check_rev(at)?;
         let mut out: Vec<KeyValue> = Vec::new();
-        let mut last: Option<(&Key, Revision, &Option<Value>)> = None;
-        let flush = |out: &mut Vec<KeyValue>, last: Option<(&Key, Revision, &Option<Value>)>| {
-            if let Some((k, r, Some(v))) = last {
+        let mut last: Option<(&Key, Revision, &Version)> = None;
+        let flush = |out: &mut Vec<KeyValue>, last: Option<(&Key, Revision, &Version)>| {
+            if let Some((
+                k,
+                r,
+                Version {
+                    value: Some(v),
+                    create_rev,
+                },
+            )) = last
+            {
                 out.push(KeyValue {
                     key: k.clone(),
                     value: v.clone(),
                     mod_rev: r,
+                    create_rev: *create_rev,
                 });
             }
         };
@@ -459,6 +484,9 @@ impl Store {
     }
 
     /// Full state image, used as the Raft snapshot payload.
+    // shortcut: the image format gained `create_rev` per version without a version tag, so images
+    // written before this change no longer decode. No released images exist yet; add a format
+    // version byte before the first release.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut w = Writer::default();
         w.u64(self.current);
@@ -473,7 +501,8 @@ impl Store {
         for ((k, r), v) in &self.data {
             w.bytes(k);
             w.u64(*r);
-            w.opt_bytes(v.as_deref());
+            w.opt_bytes(v.value.as_deref());
+            w.u64(v.create_rev);
         }
         w.u64(self.audit.len() as u64);
         self.audit.values().for_each(|r| r.write(&mut w));
@@ -498,7 +527,9 @@ impl Store {
         for _ in 0..r.u64()? {
             let k = r.bytes()?;
             let rev = r.u64()?;
-            s.data.insert((k, rev), r.opt_bytes()?);
+            let value = r.opt_bytes()?;
+            let create_rev = r.u64()?;
+            s.data.insert((k, rev), Version { value, create_rev });
         }
         for _ in 0..r.u64()? {
             let rec = AuditRecord::read(&mut r)?;
@@ -530,16 +561,24 @@ impl Store {
             time_ms: self.now_ms,
         };
         self.audit.insert((self.current, rec.key.clone()), rec);
-        self.data.insert((key, self.current), value);
+        let create_rev = match &value {
+            // A put continues the live incarnation, or starts a new one.
+            Some(_) => self
+                .latest(&key, self.current)
+                .map_or(self.current, |(_, create_rev, _)| create_rev),
+            None => 0,
+        };
+        self.data
+            .insert((key, self.current), Version { value, create_rev });
     }
 
-    /// Latest live version of `key` at or below `rev`.
-    fn latest(&self, key: &[u8], rev: Revision) -> Option<(Revision, &Value)> {
+    /// Latest live version of `key` at or below `rev`: (mod_rev, create_rev, value).
+    fn latest(&self, key: &[u8], rev: Revision) -> Option<(Revision, Revision, &Value)> {
         let (&(_, r), v) = self
             .data
             .range((key.to_vec(), 0)..=(key.to_vec(), rev))
             .next_back()?;
-        v.as_ref().map(|v| (r, v))
+        v.value.as_ref().map(|val| (r, v.create_rev, val))
     }
 
     fn check_rev(&self, at: Option<Revision>) -> Result<Revision, Error> {
@@ -580,7 +619,7 @@ impl Store {
                 Some((nk, nr, true)) => drop.push((nk.clone(), nr)),
                 _ => {}
             }
-            newest = Some((k, *r, v.is_none()));
+            newest = Some((k, *r, v.value.is_none()));
         }
         if let Some((nk, nr, true)) = newest {
             drop.push((nk.clone(), nr));
@@ -947,10 +986,10 @@ mod tests {
         }
     }
 
-    /// Naive model: a full key->(value, mod_rev) snapshot per revision.
+    /// Naive model: a full key->(value, mod_rev, create_rev) snapshot per revision.
     #[test]
     fn randomized_against_naive_model() {
-        type Snap = BTreeMap<Key, (Value, Revision)>;
+        type Snap = BTreeMap<Key, (Value, Revision, Revision)>;
         let seeds: u64 = std::env::var("FLEETR_STORE_SEEDS").map_or(200, |v| v.parse().unwrap());
         for seed in 1..=seeds {
             let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
@@ -991,7 +1030,8 @@ mod tests {
                 let mut next = snap.clone();
                 let expect = match &cmd {
                     Command::Put { value, .. } => {
-                        next.insert(key.clone(), (value.clone(), cur + 1));
+                        let c = snap.get(&key).map_or(cur + 1, |e| e.2);
+                        next.insert(key.clone(), (value.clone(), cur + 1, c));
                         Ok(cur + 1)
                     }
                     Command::Delete { .. } => {
@@ -1009,7 +1049,8 @@ mod tests {
                         if *expected_mod_rev != actual {
                             Err(Error::CasConflict { actual })
                         } else if let Some(v) = value {
-                            next.insert(key.clone(), (v.clone(), cur + 1));
+                            let c = snap.get(&key).map_or(cur + 1, |e| e.2);
+                            next.insert(key.clone(), (v.clone(), cur + 1, c));
                             Ok(cur + 1)
                         } else if next.remove(&key).is_some() {
                             Ok(cur + 1)
@@ -1124,7 +1165,7 @@ mod tests {
                     let got = s
                         .get(&k, Some(at))
                         .unwrap()
-                        .map(|kv| (kv.value, kv.mod_rev));
+                        .map(|kv| (kv.value, kv.mod_rev, kv.create_rev));
                     assert_eq!(got, m.get(&k).cloned(), "seed {seed} get at {at}");
                     // Bounds of length 0..=2 cover the empty key, prefixes and start >= end;
                     // an empty end means no upper bound.
@@ -1141,7 +1182,7 @@ mod tests {
                         .range(&start, &end, Some(at))
                         .unwrap()
                         .into_iter()
-                        .map(|kv| (kv.key, (kv.value, kv.mod_rev)))
+                        .map(|kv| (kv.key, (kv.value, kv.mod_rev, kv.create_rev)))
                         .collect();
                     let want: Snap = m
                         .iter()
@@ -1152,6 +1193,97 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn del(s: &mut Store, k: &str) -> Revision {
+        s.apply(Command::Delete { key: k.into() }).unwrap()
+    }
+
+    fn create_rev(s: &Store, k: &str, at: Option<Revision>) -> Revision {
+        s.get(k.as_bytes(), at).unwrap().unwrap().create_rev
+    }
+
+    #[test]
+    fn create_rev_put_and_update_keep_it() {
+        let mut s = Store::new();
+        put(&mut s, "a", "1"); // rev 1
+        put(&mut s, "b", "1"); // rev 2
+        put(&mut s, "a", "2"); // rev 3
+        s.apply(Command::Cas {
+            key: b"a".to_vec(),
+            expected_mod_rev: 3,
+            value: Some(b"3".to_vec()),
+        })
+        .unwrap(); // rev 4
+        let a = s.get(b"a", None).unwrap().unwrap();
+        assert_eq!((a.create_rev, a.mod_rev), (1, 4));
+        assert_eq!(create_rev(&s, "b", None), 2);
+        let all = s.range(b"", b"", None).unwrap();
+        assert_eq!(
+            all.iter().map(|kv| kv.create_rev).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+    }
+
+    #[test]
+    fn create_rev_delete_then_put_starts_a_new_incarnation() {
+        let mut s = Store::new();
+        put(&mut s, "a", "1"); // 1
+        del(&mut s, "a"); // 2
+        put(&mut s, "a", "2"); // 3
+        put(&mut s, "a", "3"); // 4
+        assert_eq!(create_rev(&s, "a", None), 3);
+        // A Txn put on a deleted key and a CAS-delete + CAS-create also start a new one.
+        s.apply(Command::Txn {
+            ops: vec![op("a", 4, None), op("b", 0, Some("x"))],
+        })
+        .unwrap(); // 5
+        s.apply(Command::Txn {
+            ops: vec![op("a", 0, Some("y")), op("b", 5, Some("z"))],
+        })
+        .unwrap(); // 6
+        assert_eq!(create_rev(&s, "a", None), 6);
+        assert_eq!(create_rev(&s, "b", None), 5);
+    }
+
+    #[test]
+    fn create_rev_history_reads_see_the_incarnation_of_that_revision() {
+        let mut s = Store::new();
+        put(&mut s, "a", "1"); // 1
+        put(&mut s, "a", "2"); // 2
+        del(&mut s, "a"); // 3
+        put(&mut s, "a", "3"); // 4
+        assert_eq!(create_rev(&s, "a", Some(1)), 1);
+        assert_eq!(create_rev(&s, "a", Some(2)), 1);
+        assert_eq!(s.get(b"a", Some(3)).unwrap(), None);
+        assert_eq!(create_rev(&s, "a", Some(4)), 4);
+        let at2 = s.range(b"", b"", Some(2)).unwrap();
+        assert_eq!(at2[0].create_rev, 1);
+    }
+
+    #[test]
+    fn create_rev_survives_snapshot_restore_and_compaction() {
+        let mut s = Store::new();
+        put(&mut s, "a", "1"); // 1: created here
+        put(&mut s, "b", "1"); // 2
+        for i in 0..5 {
+            put(&mut s, "a", &i.to_string()); // 3..=7
+        }
+        del(&mut s, "b"); // 8
+        put(&mut s, "b", "2"); // 9: new incarnation
+                               // Compact away the version that created "a" and the tombstone of "b".
+        s.apply(Command::Compact { rev: 9 }).unwrap();
+        assert_eq!(create_rev(&s, "a", None), 1);
+        assert_eq!(create_rev(&s, "b", None), 9);
+        assert_eq!(s.range(b"", b"", Some(9)).unwrap()[0].create_rev, 1);
+        let restored = Store::from_bytes(&s.to_bytes()).unwrap();
+        assert_eq!(restored, s);
+        assert_eq!(create_rev(&restored, "a", None), 1);
+        assert_eq!(create_rev(&restored, "b", None), 9);
+        // Writes after the restore keep extending the same incarnation.
+        let mut restored = restored;
+        put(&mut restored, "a", "z");
+        assert_eq!(create_rev(&restored, "a", None), 1);
     }
 
     fn op(key: &str, expected_mod_rev: Revision, value: Option<&str>) -> TxnOp {
