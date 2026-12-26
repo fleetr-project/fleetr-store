@@ -22,7 +22,7 @@ mod codec;
 pub mod local;
 pub mod replica;
 
-pub use audit::{AuditOp, AuditQuery, AuditRecord, AuditSegment, FileAudit, MemAudit};
+pub use audit::{AuditOp, AuditQuery, AuditRecord, AuditSegment, DenialAudit, FileAudit, MemAudit};
 pub use local::AuditedStore;
 
 use codec::{Reader, Writer};
@@ -72,6 +72,15 @@ pub enum Command {
         actor: String,
         reason: Option<String>,
         cmd: Box<Command>,
+    },
+    /// Record an authorization denial by `actor` as a dedicated audit record
+    /// (fleetr#139): a new revision that changes no key, so the denial replicates
+    /// and survives compaction through the same audit path as writes. Wrap in
+    /// [`Command::Stamped`] for the denial time. The proposer coalesces and caps
+    /// these; the store records exactly what it is given.
+    Denial {
+        actor: String,
+        denial: DenialAudit,
     },
 }
 
@@ -133,6 +142,11 @@ impl Command {
                 w.bytes(actor.as_bytes());
                 w.opt_bytes(reason.as_ref().map(|s| s.as_bytes()));
                 w.0.extend_from_slice(&cmd.encode());
+            }
+            Command::Denial { actor, denial } => {
+                w.u8(7);
+                w.bytes(actor.as_bytes());
+                denial.write(&mut w);
             }
         }
         w.0
@@ -198,6 +212,10 @@ impl Command {
                 }
                 Command::Txn { ops }
             }
+            7 => Command::Denial {
+                actor: String::from_utf8(r.bytes()?).ok()?,
+                denial: DenialAudit::read(r)?,
+            },
             _ => return None,
         };
         Some(cmd)
@@ -354,6 +372,26 @@ impl Store {
             }
             Command::Compact { rev } => {
                 self.compact(rev)?;
+                Ok(self.current)
+            }
+            Command::Denial { actor, denial } => {
+                self.current += 1;
+                let key = match (&denial.kind, &denial.name) {
+                    (Some(kind), Some(name)) => format!("{kind}/{name}").into_bytes(),
+                    (Some(kind), None) => kind.clone().into_bytes(),
+                    _ => Vec::new(),
+                };
+                let rec = AuditRecord {
+                    revision: self.current,
+                    key: key.clone(),
+                    op: AuditOp::Denied,
+                    actor,
+                    reason: None,
+                    time_ms: self.now_ms,
+                    denial: Some(denial),
+                };
+                self.audit.insert((self.current, key), rec);
+                self.by_time.insert(self.now_ms, self.current);
                 Ok(self.current)
             }
         }
@@ -559,6 +597,7 @@ impl Store {
             actor: by.0.clone(),
             reason: by.1.clone(),
             time_ms: self.now_ms,
+            denial: None,
         };
         self.audit.insert((self.current, rec.key.clone()), rec);
         let create_rev = match &value {
@@ -872,6 +911,7 @@ mod tests {
             actor: actor.into(),
             reason: reason.map(Into::into),
             time_ms: 100,
+            denial: None,
         };
         assert_eq!(
             all,
@@ -1072,6 +1112,7 @@ mod tests {
                         unreachable!("wrapped below")
                     }
                     Command::Txn { .. } => unreachable!("covered by the txn_* tests"),
+                    Command::Denial { .. } => unreachable!("covered by the denial_* tests"),
                 };
                 // Half the commands are stamped; stamps sometimes go backwards (clamped).
                 let cmd = if rng.next(2) == 0 {
@@ -1108,6 +1149,7 @@ mod tests {
                         actor: by.0,
                         reason: by.1,
                         time_ms: clock,
+                        denial: None,
                     });
                     hist.push(next);
                     times.push(clock);
@@ -1508,5 +1550,107 @@ mod tests {
             }
         }
         assert_eq!(s.current_revision(), rev);
+    }
+
+    fn denial_cmd() -> Command {
+        Command::Stamped {
+            at_ms: 1_700,
+            cmd: Box::new(Command::Denial {
+                actor: "mallory".into(),
+                denial: DenialAudit {
+                    verb: "delete".into(),
+                    kind: Some("Deployment".into()),
+                    name: Some("web".into()),
+                    reason: "no matching rule".into(),
+                    policy_revision: Some(9),
+                    count: 3,
+                },
+            }),
+        }
+    }
+
+    #[test]
+    fn denial_records_audit_without_changing_any_key() {
+        let mut s = Store::new();
+        s.apply(Command::Put {
+            key: b"Deployment/web".to_vec(),
+            value: b"v".to_vec(),
+        })
+        .unwrap();
+        let rev = s.apply(denial_cmd()).unwrap();
+        assert_eq!(rev, 2);
+        // The denied delete changed nothing, at the denial revision or later.
+        assert_eq!(
+            s.get(b"Deployment/web", Some(2)).unwrap().unwrap().value,
+            b"v"
+        );
+        let recs = s.audit(&[], &AuditQuery::default());
+        assert_eq!(recs.len(), 2);
+        let d = &recs[1];
+        assert_eq!(d.op, AuditOp::Denied);
+        assert_eq!(d.key, b"Deployment/web");
+        assert_eq!(d.actor, "mallory");
+        assert_eq!(d.time_ms, 1_700);
+        let denial = d.denial.as_ref().expect("denial fields recorded");
+        assert_eq!(denial.verb, "delete");
+        assert_eq!(denial.kind.as_deref(), Some("Deployment"));
+        assert_eq!(denial.name.as_deref(), Some("web"));
+        assert_eq!(denial.reason, "no matching rule");
+        assert_eq!(denial.policy_revision, Some(9));
+        assert_eq!(denial.count, 3);
+        // Prefix and actor queries find it like a write record.
+        let q = AuditQuery {
+            key_prefix: b"Deployment/".to_vec(),
+            actor: Some("mallory".into()),
+            ..AuditQuery::default()
+        };
+        assert_eq!(s.audit(&[], &q).len(), 1);
+    }
+
+    #[test]
+    fn denial_command_and_record_round_trip_and_survive_compaction() {
+        let cmd = denial_cmd();
+        assert_eq!(Command::decode(&cmd.encode()), Some(cmd.clone()));
+        let mut s = Store::new();
+        s.apply(cmd).unwrap();
+        // Snapshot image round-trips the denial record.
+        let back = Store::from_bytes(&s.to_bytes()).unwrap();
+        assert_eq!(
+            back.audit(&[], &AuditQuery::default()),
+            s.audit(&[], &AuditQuery::default())
+        );
+        // Compaction archives it like a write record; the query answer is unchanged.
+        s.apply(Command::Put {
+            key: b"k".to_vec(),
+            value: b"v".to_vec(),
+        })
+        .unwrap();
+        let archive = s.audit_to_archive(&Command::Compact { rev: 2 }, 0);
+        assert_eq!(archive.len(), 1);
+        assert_eq!(archive[0].op, AuditOp::Denied);
+        s.apply(Command::Compact { rev: 2 }).unwrap();
+        let all = s.audit(&archive, &AuditQuery::default());
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0], archive[0]);
+    }
+
+    #[test]
+    fn kindless_denial_has_an_empty_key() {
+        let mut s = Store::new();
+        s.apply(Command::Denial {
+            actor: "mallory".into(),
+            denial: DenialAudit {
+                verb: "audit".into(),
+                kind: None,
+                name: None,
+                reason: "no matching rule".into(),
+                policy_revision: None,
+                count: 1,
+            },
+        })
+        .unwrap();
+        let recs = s.audit(&[], &AuditQuery::default());
+        assert_eq!(recs[0].key, b"");
+        assert_eq!(recs[0].denial.as_ref().unwrap().verb, "audit");
     }
 }

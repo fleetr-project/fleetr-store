@@ -18,6 +18,65 @@ use std::path::Path;
 pub enum AuditOp {
     Put,
     Delete,
+    /// An authorization denial recorded by [`Command::Denial`](crate::Command::Denial):
+    /// the revision changed no key, and the record's `denial` field says what was refused.
+    Denied,
+}
+
+/// What an [`AuditOp::Denied`] record refused (fleetr#139, docs/rbac.md section 4 in
+/// the integration repo). The store treats the strings as opaque; the API layer owns
+/// their vocabulary (verb and kind names, the denial reason text).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DenialAudit {
+    /// The refused operation, e.g. `delete`.
+    pub verb: String,
+    /// The kind acted on; `None` for a kindless verb (`plan`, `audit`) and watch-all.
+    pub kind: Option<String>,
+    /// The object name, when the operation named one.
+    pub name: Option<String>,
+    /// Why it was refused, e.g. `no matching rule`.
+    pub reason: String,
+    /// Revision of the policy snapshot that decided; `None` while no snapshot was ready.
+    pub policy_revision: Option<Revision>,
+    /// Denials coalesced into this record (at least 1).
+    pub count: u64,
+}
+
+impl DenialAudit {
+    pub(crate) fn write(&self, w: &mut Writer) {
+        w.bytes(self.verb.as_bytes());
+        w.opt_bytes(self.kind.as_ref().map(|s| s.as_bytes()));
+        w.opt_bytes(self.name.as_ref().map(|s| s.as_bytes()));
+        w.bytes(self.reason.as_bytes());
+        match self.policy_revision {
+            None => w.u8(0),
+            Some(rev) => {
+                w.u8(1);
+                w.u64(rev);
+            }
+        }
+        w.u64(self.count);
+    }
+
+    pub(crate) fn read(r: &mut Reader) -> Option<DenialAudit> {
+        let text = |r: &mut Reader| String::from_utf8(r.bytes()?).ok();
+        let opt_text = |r: &mut Reader| match r.opt_bytes()? {
+            None => Some(None),
+            Some(b) => String::from_utf8(b).ok().map(Some),
+        };
+        Some(DenialAudit {
+            verb: text(r)?,
+            kind: opt_text(r)?,
+            name: opt_text(r)?,
+            reason: text(r)?,
+            policy_revision: match r.u8()? {
+                0 => None,
+                1 => Some(r.u64()?),
+                _ => return None,
+            },
+            count: r.u64()?,
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,6 +89,10 @@ pub struct AuditRecord {
     pub reason: Option<String>,
     /// Store clock at the write (ms since the Unix epoch; 0 before the first stamp).
     pub time_ms: u64,
+    /// Set exactly when `op` is [`AuditOp::Denied`]: what was refused. The record's
+    /// `actor` is the denied identity and its `key` is `Kind/name`, `Kind`, or empty
+    /// for a kindless denial, mirroring `kind`/`name` here for prefix queries.
+    pub denial: Option<DenialAudit>,
 }
 
 impl AuditRecord {
@@ -39,19 +102,40 @@ impl AuditRecord {
         w.u8(match self.op {
             AuditOp::Put => 0,
             AuditOp::Delete => 1,
+            AuditOp::Denied => 2,
         });
         w.bytes(self.actor.as_bytes());
         w.opt_bytes(self.reason.as_ref().map(|s| s.as_bytes()));
         w.u64(self.time_ms);
+        match &self.denial {
+            None => w.u8(0),
+            Some(d) => {
+                w.u8(1);
+                d.write(w);
+            }
+        }
     }
 
     pub(crate) fn read(r: &mut Reader) -> Option<AuditRecord> {
+        Self::read_inner(r, false)
+    }
+
+    /// Like [`AuditRecord::read`], but a record ending at `time_ms` (written
+    /// before denial audit existed) still decodes. Only for a framed segment
+    /// payload, where end-of-input is unambiguous; a snapshot image always
+    /// carries the presence byte.
+    pub(crate) fn read_segment(r: &mut Reader) -> Option<AuditRecord> {
+        Self::read_inner(r, true)
+    }
+
+    fn read_inner(r: &mut Reader, segment: bool) -> Option<AuditRecord> {
         Some(AuditRecord {
             revision: r.u64()?,
             key: r.bytes()?,
             op: match r.u8()? {
                 0 => AuditOp::Put,
                 1 => AuditOp::Delete,
+                2 => AuditOp::Denied,
                 _ => return None,
             },
             actor: String::from_utf8(r.bytes()?).ok()?,
@@ -60,6 +144,19 @@ impl AuditRecord {
                 Some(b) => Some(String::from_utf8(b).ok()?),
             },
             time_ms: r.u64()?,
+            // Records written before denial audit existed end at `time_ms`; in a
+            // framed segment payload that is end-of-input, so they still decode.
+            // (In a snapshot image the trailing presence byte is always written;
+            // pre-denial images do not decode, as with `create_rev` before them.)
+            denial: if segment && r.end().is_some() {
+                None
+            } else {
+                match r.u8()? {
+                    0 => None,
+                    1 => Some(DenialAudit::read(r)?),
+                    _ => return None,
+                }
+            },
         })
     }
 }
@@ -138,7 +235,7 @@ impl FileAudit {
             .into_iter()
             .map(|payload| {
                 let mut pr = Reader(payload);
-                let rec = AuditRecord::read(&mut pr).filter(|_| pr.end().is_some());
+                let rec = AuditRecord::read_segment(&mut pr).filter(|_| pr.end().is_some());
                 rec.ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "corrupt audit record")
                 })
@@ -182,6 +279,7 @@ mod tests {
             actor: actor.into(),
             reason: revision.is_multiple_of(2).then(|| "why".into()),
             time_ms: revision * 10,
+            denial: None,
         }
     }
 
@@ -265,5 +363,27 @@ mod tests {
         last[13] ^= 1;
         std::fs::write(&p, &last).unwrap();
         assert!(FileAudit::open(&p).unwrap().records().is_empty());
+    }
+
+    #[test]
+    fn file_audit_reads_records_written_before_denial_audit() {
+        // A pre-denial record ends at time_ms, with no denial presence byte.
+        let dir = std::env::temp_dir().join(format!("fleetr-audit-old-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("audit");
+        let mut payload = Writer::default();
+        payload.u64(1);
+        payload.bytes(b"Pod/web");
+        payload.u8(0);
+        payload.bytes(b"alice");
+        payload.opt_bytes(Some(b"why"));
+        payload.u64(42);
+        let mut framed = Writer::default();
+        write_frame(&mut framed, &payload.0, Framing::Plain);
+        std::fs::write(&p, &framed.0).unwrap();
+        let records = FileAudit::open(&p).unwrap().records().to_vec();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].actor, "alice");
+        assert_eq!(records[0].denial, None);
     }
 }
