@@ -94,14 +94,17 @@ impl Wal for MemWal {
 /// length CRC telling a corrupted length from a torn write. Files from before the
 /// framing (no magic) are rejected with `InvalidData` rather than parsed or
 /// truncated; the project has no deployed WALs to migrate (hypothesis: verify by
-/// checking no cluster predating this change is still in use).
+/// checking no cluster predating this change is still in use). The same applies
+/// to `FLTRWAL1` files: version 2 adds the joint voter set to the membership
+/// encoding (fleetr-project/fleetr-raft#16), so a version 1 WAL is rejected
+/// rather than read with its joint state silently dropped.
 pub struct FileWal {
     path: PathBuf,
     file: File,
     mem: MemWal,
 }
 
-const WAL_MAGIC: &[u8; 8] = b"FLTRWAL1";
+const WAL_MAGIC: &[u8; 8] = b"FLTRWAL2";
 
 const REC_HS: u8 = 1;
 const REC_SNAP: u8 = 2;
@@ -264,6 +267,15 @@ fn write_membership(w: &mut Writer, m: &Membership) {
         w.u64(set.len() as u64);
         set.iter().for_each(|&id| w.u64(id));
     }
+    // Joint voter set: flag, then the set when joint.
+    match &m.new_voters {
+        None => w.u8(0),
+        Some(new) => {
+            w.u8(1);
+            w.u64(new.len() as u64);
+            new.iter().for_each(|&id| w.u64(id));
+        }
+    }
 }
 
 fn read_membership(r: &mut Reader) -> Option<Membership> {
@@ -273,6 +285,17 @@ fn read_membership(r: &mut Reader) -> Option<Membership> {
             set.insert(r.u64()?);
         }
     }
+    m.new_voters = match r.u8()? {
+        0 => None,
+        1 => {
+            let mut new = std::collections::BTreeSet::new();
+            for _ in 0..r.u64()? {
+                new.insert(r.u64()?);
+            }
+            Some(new)
+        }
+        _ => return None,
+    };
     Some(m)
 }
 
@@ -599,9 +622,12 @@ mod tests {
     #[test]
     fn file_wal_reopens_to_the_same_state_and_drops_a_torn_tail() {
         let p = tmp_path("wal");
+        // Joint, so the reopen below covers the new voter set in both the
+        // entry and snapshot membership encodings.
         let conf = Membership {
             voters: BTreeSet::from([1, 2]),
             learners: BTreeSet::from([3]),
+            new_voters: Some(BTreeSet::from([2, 4])),
         };
         let mut want = MemWal::default();
         {
@@ -645,6 +671,16 @@ mod tests {
         assert_eq!(fs::metadata(&p).unwrap().len(), len, "tail truncated");
         reopened.append(&[entry(3, 4, b"d")]).unwrap();
         assert_eq!(FileWal::open(&p).unwrap().load().2.len(), 3);
+    }
+
+    #[test]
+    fn file_wal_rejects_version_1_magic() {
+        // A FLTRWAL1 file predates the joint membership encoding; opening it
+        // must fail loudly instead of dropping joint state.
+        let p = tmp_path("wal-v1");
+        fs::write(&p, b"FLTRWAL1").unwrap();
+        let err = FileWal::open(&p).err().expect("v1 WAL rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
     /// Write a WAL of several records; returns the file bytes, the byte offset at which
