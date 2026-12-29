@@ -63,7 +63,7 @@ impl<A: AuditSegment> AuditedStore<A> {
     /// an IO error from the segment leaves the store untouched (`Err` outer) and a crash
     /// between the two steps is repaired by applying the same command again.
     pub fn apply(&mut self, cmd: Command) -> io::Result<Result<Revision, Error>> {
-        let last = self.audit.records().last().map_or(0, |r| r.revision);
+        let last = self.audit.last_revision();
         let recs = self.store.audit_to_archive(&cmd, last);
         if !recs.is_empty() {
             self.audit.append(&recs)?;
@@ -72,9 +72,12 @@ impl<A: AuditSegment> AuditedStore<A> {
     }
 
     /// Audit records matching `q` in revision order: archived records of compacted
-    /// revisions followed by the live ones.
-    pub fn audit(&self, q: &AuditQuery) -> Vec<AuditRecord> {
-        self.store.audit(self.audit.records(), q)
+    /// revisions followed by the live ones. Only the archived records inside `q`'s
+    /// revision range (and below the compaction point) are read from the segment.
+    pub fn audit(&self, q: &AuditQuery) -> io::Result<Vec<AuditRecord>> {
+        let archived =
+            crate::audit::archived_in_range(&self.audit, self.store.compacted_revision(), q)?;
+        Ok(self.store.audit(&archived, q))
     }
 }
 
@@ -147,15 +150,15 @@ mod tests {
     fn answers_survive_compaction_and_reopen() {
         let mut h = AuditedStore::new(MemAudit::default());
         populate(&mut h);
-        let before: Vec<_> = queries().iter().map(|q| h.audit(q)).collect();
+        let before: Vec<_> = queries().iter().map(|q| h.audit(q).unwrap()).collect();
         assert_eq!(before[0].len(), 5, "4 revisions, the Txn wrote 2 records");
 
         let cur = h.current_revision();
         h.apply(Command::Compact { rev: cur }).unwrap().unwrap();
         assert_eq!(h.compacted_revision(), cur);
-        let after: Vec<_> = queries().iter().map(|q| h.audit(q)).collect();
+        let after: Vec<_> = queries().iter().map(|q| h.audit(q).unwrap()).collect();
         assert_eq!(before, after, "compaction must not change audit answers");
-        assert!(!h.segment().records().is_empty(), "records were archived");
+        assert!(!h.segment().is_empty(), "records were archived");
     }
 
     #[test]
@@ -184,12 +187,12 @@ mod tests {
         populate(&mut h);
         let cur = h.current_revision();
         h.apply(Command::Compact { rev: cur }).unwrap().unwrap();
-        let want: Vec<_> = queries().iter().map(|q| h.audit(q)).collect();
+        let want: Vec<_> = queries().iter().map(|q| h.audit(q).unwrap()).collect();
 
         let (store, seg) = h.into_parts();
         drop(seg);
         let h = AuditedStore::from_parts(store, FileAudit::open(&path).unwrap());
-        let got: Vec<_> = queries().iter().map(|q| h.audit(q)).collect();
+        let got: Vec<_> = queries().iter().map(|q| h.audit(q).unwrap()).collect();
         assert_eq!(want, got);
         std::fs::remove_file(&path).unwrap();
     }
@@ -198,7 +201,7 @@ mod tests {
     fn reapplying_a_compaction_after_a_crash_does_not_duplicate() {
         let mut h = AuditedStore::new(MemAudit::default());
         populate(&mut h);
-        let want = h.audit(&AuditQuery::default());
+        let want = h.audit(&AuditQuery::default()).unwrap();
         let cur = h.current_revision();
         let compact = Command::Compact { rev: cur };
 
@@ -209,11 +212,11 @@ mod tests {
         assert!(!recs.is_empty());
         seg.append(&recs).unwrap();
         let mut h = AuditedStore::from_parts(store, seg);
-        let archived = h.segment().records().len();
+        let archived = h.segment().len();
 
         h.apply(compact).unwrap().unwrap();
-        assert_eq!(h.segment().records().len(), archived, "no duplicates");
-        assert_eq!(h.audit(&AuditQuery::default()), want);
+        assert_eq!(h.segment().len(), archived, "no duplicates");
+        assert_eq!(h.audit(&AuditQuery::default()).unwrap(), want);
     }
 
     #[test]
@@ -223,8 +226,20 @@ mod tests {
             fn append(&mut self, _: &[AuditRecord]) -> io::Result<()> {
                 Err(io::Error::other("disk full"))
             }
-            fn records(&self) -> &[AuditRecord] {
-                &self.0
+            fn last_revision(&self) -> Revision {
+                self.0.last().map_or(0, |r| r.revision)
+            }
+            fn len(&self) -> u64 {
+                self.0.len() as u64
+            }
+            fn query(&self, q: &AuditQuery) -> io::Result<Vec<AuditRecord>> {
+                Ok(self.0.iter().filter(|r| q.matches(r)).cloned().collect())
+            }
+            fn for_each(
+                &self,
+                f: &mut dyn FnMut(&AuditRecord) -> io::Result<()>,
+            ) -> io::Result<()> {
+                self.0.iter().try_for_each(f)
             }
         }
         let mut h = AuditedStore::new(Full(Vec::new()));
@@ -281,7 +296,7 @@ mod tests {
                 );
             }
             for q in queries() {
-                assert_eq!(h.audit(&q), oracle.audit(&[], &q), "seed {seed}");
+                assert_eq!(h.audit(&q).unwrap(), oracle.audit(&[], &q), "seed {seed}");
             }
         }
     }
