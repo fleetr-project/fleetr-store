@@ -301,7 +301,12 @@ impl FileAudit {
                     f.read_exact(&mut header)?;
                     let len = u64::from_be_bytes(header[..8].try_into().unwrap());
                     let crc = u32::from_be_bytes(header[8..].try_into().unwrap());
-                    let frame_end = pos + 12 + len;
+                    // A torn header can claim a length near u64::MAX; checked
+                    // arithmetic keeps that a torn tail, not an overflow panic.
+                    let Some(frame_end) = pos.checked_add(12).and_then(|p| p.checked_add(len))
+                    else {
+                        break;
+                    };
                     if frame_end > file_len {
                         break;
                     }
@@ -340,7 +345,18 @@ impl FileAudit {
         f.read_exact(&mut header)?;
         let len = u64::from_be_bytes(header[..8].try_into().unwrap());
         let crc = u32::from_be_bytes(header[8..].try_into().unwrap());
-        let mut payload = vec![0u8; len as usize];
+        // Bound the claimed length against the file before allocating, so a
+        // segment mutated after `open` is corruption, not a huge allocation.
+        let file_len = f.metadata()?.len();
+        let frame_end = offset
+            .checked_add(12)
+            .and_then(|p| p.checked_add(len))
+            .ok_or_else(corrupt)?;
+        if frame_end > file_len {
+            return Err(corrupt());
+        }
+        let len = usize::try_from(len).map_err(|_| corrupt())?;
+        let mut payload = vec![0u8; len];
         f.read_exact(&mut payload)?;
         if crc32(&payload) != crc {
             return Err(corrupt());
@@ -502,6 +518,41 @@ mod tests {
         last[13] ^= 1;
         std::fs::write(&p, &last).unwrap();
         assert!(FileAudit::open(&p).unwrap().is_empty());
+    }
+
+    #[test]
+    fn file_audit_open_truncates_a_header_claiming_a_huge_length() {
+        let dir = std::env::temp_dir().join(format!("fleetr-audit-huge-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("audit");
+        let _ = std::fs::remove_file(&p);
+        let want = vec![rec(1, "a")];
+        FileAudit::open(&p).unwrap().append(&want).unwrap();
+        let good = std::fs::read(&p).unwrap();
+
+        // A torn final header claiming len = u64::MAX must not overflow the
+        // frame-end computation; it is a torn tail like any short frame.
+        let mut torn = good.clone();
+        torn.extend_from_slice(&u64::MAX.to_be_bytes());
+        torn.extend_from_slice(&0u32.to_be_bytes());
+        torn.extend_from_slice(&[0u8; 8]);
+        std::fs::write(&p, &torn).unwrap();
+        let mut f = FileAudit::open(&p).unwrap();
+        assert_eq!(all(&f), want, "good records survive");
+        assert_eq!(std::fs::read(&p).unwrap(), good, "tail truncated");
+        f.append(&[rec(2, "b")]).unwrap();
+        assert_eq!(FileAudit::open(&p).unwrap().len(), 2);
+
+        // A segment mutated after open to claim a huge length is corruption
+        // on query, not a huge allocation.
+        let f = FileAudit::open(&p).unwrap();
+        let mut mutated = std::fs::read(&p).unwrap();
+        mutated[..8].copy_from_slice(&u64::MAX.to_be_bytes());
+        std::fs::write(&p, &mutated).unwrap();
+        assert_eq!(
+            f.query(&AuditQuery::default()).err().map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidData)
+        );
     }
 
     #[test]
