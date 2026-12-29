@@ -31,6 +31,11 @@ pub type Key = Vec<u8>;
 pub type Value = Vec<u8>;
 pub type Revision = u64;
 
+/// Snapshot image header: magic, then one format-version byte. See
+/// [`Store::to_bytes`] for the layout and the pre-header rejection decision.
+const IMAGE_MAGIC: &[u8] = b"FLST";
+const IMAGE_VERSION: u8 = 1;
+
 /// A write applied to the store. Deterministic: the same command sequence yields the same state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -522,11 +527,22 @@ impl Store {
     }
 
     /// Full state image, used as the Raft snapshot payload.
-    // shortcut: the image format gained `create_rev` per version without a version tag, so images
-    // written before this change no longer decode. No released images exist yet; add a format
-    // version byte before the first release.
+    ///
+    /// Layout: a 5-byte header, then the payload. The header is the magic
+    /// `FLST` (4 bytes) followed by one format-version byte (currently 1);
+    /// the payload after it is the pre-header encoding unchanged: `current`,
+    /// `compacted`, `now_ms`, the time index, every key version (with its
+    /// `create_rev`), and the live audit records, all big-endian via
+    /// [`Writer`]. Bump the version byte on any payload layout change so an
+    /// old reader rejects a new image instead of mis-decoding it.
+    ///
+    /// Images written before the header existed are rejected, not decoded:
+    /// no released images exist, so there is nothing to stay compatible
+    /// with, and guessing would reintroduce the ambiguity the header removes.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut w = Writer::default();
+        w.0.extend_from_slice(IMAGE_MAGIC);
+        w.u8(IMAGE_VERSION);
         w.u64(self.current);
         w.u64(self.compacted);
         w.u64(self.now_ms);
@@ -547,9 +563,17 @@ impl Store {
         w.0
     }
 
-    /// Inverse of [`Store::to_bytes`]; `None` on malformed input.
+    /// Inverse of [`Store::to_bytes`]; `None` on malformed input, including
+    /// a truncated header, a wrong magic, or an unknown format version.
     pub fn from_bytes(b: &[u8]) -> Option<Store> {
-        let mut r = Reader(b);
+        let header = IMAGE_MAGIC.len() + 1;
+        if b.len() < header || &b[..IMAGE_MAGIC.len()] != IMAGE_MAGIC {
+            return None;
+        }
+        if b[IMAGE_MAGIC.len()] != IMAGE_VERSION {
+            return None;
+        }
+        let mut r = Reader(&b[header..]);
         let mut s = Store {
             current: r.u64()?,
             compacted: r.u64()?,
@@ -1013,6 +1037,73 @@ mod tests {
         let mut b = audited("a", None, del()).encode();
         b[9] = 0xFF;
         assert_eq!(Command::decode(&b), None);
+    }
+
+    #[test]
+    fn image_version_header_rejects_unknown_and_pre_version_images() {
+        // Build state covering current/compacted/now_ms, a version with a
+        // create_rev older than its mod_rev, a tombstone, and audit records.
+        let mut s = Store::new();
+        s.apply(audited(
+            "alice",
+            Some("seed"),
+            stamped(
+                1_000,
+                Command::Put {
+                    key: b"a".to_vec(),
+                    value: b"1".to_vec(),
+                },
+            ),
+        ))
+        .unwrap();
+        put(&mut s, "a", "2"); // mod_rev 2, create_rev stays 1
+        put(&mut s, "b", "x");
+        s.apply(Command::Delete { key: "b".into() }).unwrap(); // tombstone
+        s.apply(Command::Compact { rev: 2 }).unwrap();
+        assert_eq!(s.compacted_revision(), 2);
+        assert_eq!(s.now_ms(), 1_000);
+
+        let img = s.to_bytes();
+        // Header is exactly magic + version, payload after it unchanged.
+        assert_eq!(&img[..IMAGE_MAGIC.len()], IMAGE_MAGIC);
+        assert_eq!(img[IMAGE_MAGIC.len()], IMAGE_VERSION);
+        // Round-trip preserves everything, including create_rev and audit.
+        let back = Store::from_bytes(&img).unwrap();
+        assert_eq!(back, s);
+        assert_eq!(back.current_revision(), s.current_revision());
+        assert_eq!(back.compacted_revision(), 2);
+        assert_eq!(back.now_ms(), 1_000);
+        assert_eq!(back.get(b"a", None).unwrap().unwrap().create_rev, 1);
+        // Live audit records (revisions 2..=4; compaction dropped revision 1).
+        assert_eq!(back.audit(&[], &AuditQuery::default()).len(), 3);
+
+        // Unknown version: rejected, never partially decoded. This is the
+        // assertion that fails on the old unversioned format, where byte 4
+        // was payload and flipping it changed `current` instead.
+        for v in [0u8, 2, 255] {
+            let mut bad = img.clone();
+            bad[IMAGE_MAGIC.len()] = v;
+            assert_eq!(Store::from_bytes(&bad), None, "version {v}");
+        }
+        // Wrong magic is rejected too.
+        let mut bad = img.clone();
+        bad[0] ^= 0xFF;
+        assert_eq!(Store::from_bytes(&bad), None, "magic");
+        // Decision pinned: a pre-version image (the payload alone, exactly
+        // what the old format wrote) does not decode.
+        assert_eq!(
+            Store::from_bytes(&img[IMAGE_MAGIC.len() + 1..]),
+            None,
+            "pre-version image"
+        );
+        // Every truncation, header included, returns None without panicking.
+        for n in 0..img.len() {
+            assert_eq!(Store::from_bytes(&img[..n]), None, "truncated to {n}");
+        }
+        // Trailing garbage after a valid image is still rejected.
+        let mut long = img.clone();
+        long.push(0);
+        assert_eq!(Store::from_bytes(&long), None, "trailing byte");
     }
 
     /// xorshift64; tests only, keeps the crate dependency-free.
