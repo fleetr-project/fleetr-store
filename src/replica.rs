@@ -417,9 +417,12 @@ impl<W: Wal, A: AuditSegment> Replica<W, A> {
         (self.wal, self.audit)
     }
 
-    /// Audit records matching `q`, archived and live, in revision order.
-    pub fn audit(&self, q: &AuditQuery) -> Vec<AuditRecord> {
-        self.store.audit(self.audit.records(), q)
+    /// Audit records matching `q`, archived and live, in revision order. Only the
+    /// archived records inside `q`'s revision range are read from the segment.
+    pub fn audit(&self, q: &AuditQuery) -> io::Result<Vec<AuditRecord>> {
+        let archived =
+            crate::audit::archived_in_range(&self.audit, self.store.compacted_revision(), q)?;
+        Ok(self.store.audit(&archived, q))
     }
 
     /// Propose a store command; see [`Ready::proposed`].
@@ -429,10 +432,7 @@ impl<W: Wal, A: AuditSegment> Replica<W, A> {
 
     /// Snapshot the store at the applied index and compact the Raft log.
     pub fn compact(&mut self) -> io::Result<Ready> {
-        let (index, data) = (
-            self.applied,
-            encode_image(&self.store, self.audit.records()),
-        );
+        let (index, data) = (self.applied, encode_image(&self.store, &self.audit)?);
         self.step(Input::Compact { index, data })
     }
 
@@ -496,7 +496,7 @@ impl<W: Wal, A: AuditSegment> Replica<W, A> {
             if let Some(cmd) = Command::decode(&e.data) {
                 // Archive before applying: a crash in between re-applies the entry, and
                 // `last` keeps the re-archive from duplicating records.
-                let last = self.audit.records().last().map_or(0, |r| r.revision);
+                let last = self.audit.last_revision();
                 let recs = self.store.audit_to_archive(&cmd, last);
                 if !recs.is_empty() {
                     self.audit.append(&recs)?;
@@ -512,13 +512,17 @@ impl<W: Wal, A: AuditSegment> Replica<W, A> {
     }
 }
 
-/// Snapshot image: the store image followed by the audit segment.
-fn encode_image(store: &Store, archived: &[AuditRecord]) -> Vec<u8> {
+/// Snapshot image: the store image followed by the audit segment, streamed
+/// record by record from the segment (never materialized as a whole).
+fn encode_image<A: AuditSegment>(store: &Store, archived: &A) -> io::Result<Vec<u8>> {
     let mut w = Writer::default();
     w.bytes(&store.to_bytes());
-    w.u64(archived.len() as u64);
-    archived.iter().for_each(|r| r.write(&mut w));
-    w.0
+    w.u64(archived.len());
+    archived.for_each(&mut |r| {
+        r.write(&mut w);
+        Ok(())
+    })?;
+    Ok(w.0)
 }
 
 fn decode_image(data: &[u8]) -> io::Result<(Store, Vec<AuditRecord>)> {
@@ -536,7 +540,7 @@ fn decode_image(data: &[u8]) -> io::Result<(Store, Vec<AuditRecord>)> {
 /// Append the records of `archived` above the segment's last revision. Both sides are in
 /// revision order: every writer of a segment only appends above its last revision.
 fn merge_archived<A: AuditSegment>(audit: &mut A, archived: &[AuditRecord]) -> io::Result<()> {
-    let last = audit.records().last().map_or(0, |r| r.revision);
+    let last = audit.last_revision();
     let from = archived.partition_point(|r| r.revision <= last);
     if from < archived.len() {
         audit.append(&archived[from..])?;
@@ -968,15 +972,19 @@ mod tests {
                 ..AuditQuery::default()
             },
         ];
-        let answers =
-            |r: &Replica<MemWal, FileAudit>| queries.iter().map(|q| r.audit(q)).collect::<Vec<_>>();
+        let answers = |r: &Replica<MemWal, FileAudit>| {
+            queries
+                .iter()
+                .map(|q| r.audit(q).unwrap())
+                .collect::<Vec<_>>()
+        };
         let before = answers(&r);
         assert_eq!(before[0].len(), 4);
         assert_eq!(before[1].len(), 2);
         assert_eq!(before[2].len(), 1);
         r.propose(&Command::Compact { rev: 4 }).unwrap();
         assert_eq!(r.store().compacted_revision(), 4);
-        assert_eq!(r.audit.records().len(), 3, "revisions 1..=3 archived");
+        assert_eq!(r.audit.len(), 3, "revisions 1..=3 archived");
         assert_eq!(answers(&r), before);
 
         // Restart: the log replays the compaction; the segment on disk is not duplicated.
@@ -985,7 +993,7 @@ mod tests {
         while r.store().compacted_revision() != 4 {
             r.step(Input::Tick).unwrap();
         }
-        assert_eq!(FileAudit::open(&path).unwrap().records().len(), 3);
+        assert_eq!(FileAudit::open(&path).unwrap().len(), 3);
         assert_eq!(answers(&r), before);
     }
 
@@ -1066,26 +1074,26 @@ mod tests {
         pump(&mut rs, None, 60);
         assert_eq!(rs[fi].store().compacted_revision(), 5);
         let q = AuditQuery::default();
-        let want = rs[leader].audit(&q);
+        let want = rs[leader].audit(&q).unwrap();
         assert_eq!(want.len(), 5);
-        assert_eq!(rs[fi].audit(&q), want);
+        assert_eq!(rs[fi].audit(&q).unwrap(), want);
 
         // Restart the follower from its WAL and segment: still identical.
         let (wal, audit) = rs.remove(fi).into_parts();
         rs.insert(fi, Replica::open_with_audit(cfg(cut), wal, audit).unwrap());
         pump(&mut rs, None, 30);
-        assert_eq!(rs[fi].audit(&q), want);
+        assert_eq!(rs[fi].audit(&q).unwrap(), want);
 
         // Restart with a lost segment: the snapshot image restores the archive, once.
         let (wal, _) = rs.remove(fi).into_parts();
         let r = Replica::open_with_audit(cfg(cut), wal, MemAudit::default()).unwrap();
-        assert_eq!(r.audit(&q), want);
+        assert_eq!(r.audit(&q).unwrap(), want);
         let (wal, audit) = r.into_parts();
-        assert_eq!(audit.records().len(), 4, "revisions 1..=4 archived once");
+        assert_eq!(audit.len(), 4, "revisions 1..=4 archived once");
         // Reopening again with that segment does not duplicate anything.
         let r = Replica::open_with_audit(cfg(cut), wal, audit).unwrap();
-        assert_eq!(r.audit(&q), want);
-        assert_eq!(r.into_parts().1.records().len(), 4);
+        assert_eq!(r.audit(&q).unwrap(), want);
+        assert_eq!(r.into_parts().1.len(), 4);
     }
 
     #[test]
@@ -1224,8 +1232,17 @@ mod fail_stop_tests {
             check(&self.fault, Op::Audit)?;
             self.inner.append(recs)
         }
-        fn records(&self) -> &[AuditRecord] {
-            self.inner.records()
+        fn last_revision(&self) -> Revision {
+            self.inner.last_revision()
+        }
+        fn len(&self) -> u64 {
+            self.inner.len()
+        }
+        fn query(&self, q: &crate::AuditQuery) -> io::Result<Vec<AuditRecord>> {
+            self.inner.query(q)
+        }
+        fn for_each(&self, f: &mut dyn FnMut(&AuditRecord) -> io::Result<()>) -> io::Result<()> {
+            self.inner.for_each(f)
         }
     }
 
@@ -1286,7 +1303,7 @@ mod fail_stop_tests {
             r.store().clone(),
             r.applied(),
             r.wal.load(),
-            r.audit.records().len(),
+            r.audit.len() as usize,
         )
     }
 
@@ -1381,6 +1398,7 @@ mod fail_stop_tests {
         assert!(r.store().get(b"a", Some(1)).is_err());
         let revs: Vec<_> = r
             .audit(&AuditQuery::default())
+            .unwrap()
             .iter()
             .map(|a| a.revision)
             .collect();
