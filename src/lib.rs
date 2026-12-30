@@ -15,7 +15,7 @@
 //! [`AuditSegment`] (see [`Store::audit_to_archive`]), and [`Store::audit`] answers queries
 //! over the archive plus the live records, so results do not change with compaction.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub mod audit;
 mod codec;
@@ -279,6 +279,12 @@ struct Version {
 pub struct Store {
     /// `None` value = tombstone.
     data: BTreeMap<(Key, Revision), Version>,
+    /// Distinct keys with at least one retained version in `data`, so
+    /// [`Store::range`] visits each key in the range once and seeks its
+    /// version instead of scanning every retained version. Derived state:
+    /// kept in sync by `record` and `compact`, rebuilt by
+    /// [`Store::from_bytes`], and not part of the snapshot wire format.
+    keys: BTreeSet<Key>,
     current: Revision,
     compacted: Revision,
     /// Store clock: the latest (clamped) stamp applied, in ms. 0 until the first stamp.
@@ -482,7 +488,6 @@ impl Store {
 
     /// All live keys in `[start, end)` at `at` (latest when `None`), in key order.
     /// An empty `end` means "no upper bound".
-    // shortcut: scans every version in the range, upgrade to a per-key index if ranges get slow.
     pub fn range(
         &self,
         start: &[u8],
@@ -491,38 +496,19 @@ impl Store {
     ) -> Result<Vec<KeyValue>, Error> {
         let rev = self.check_rev(at)?;
         let mut out: Vec<KeyValue> = Vec::new();
-        let mut last: Option<(&Key, Revision, &Version)> = None;
-        let flush = |out: &mut Vec<KeyValue>, last: Option<(&Key, Revision, &Version)>| {
-            if let Some((
-                k,
-                r,
-                Version {
-                    value: Some(v),
-                    create_rev,
-                },
-            )) = last
-            {
-                out.push(KeyValue {
-                    key: k.clone(),
-                    value: v.clone(),
-                    mod_rev: r,
-                    create_rev: *create_rev,
-                });
-            }
-        };
-        for ((k, r), v) in self.data.range((start.to_vec(), 0)..) {
-            if !end.is_empty() && k.as_slice() >= end {
+        for key in self.keys.range(start.to_vec()..) {
+            if !end.is_empty() && key.as_slice() >= end {
                 break;
             }
-            if *r > rev {
-                continue;
+            if let Some((mod_rev, create_rev, value)) = self.latest(key, rev) {
+                out.push(KeyValue {
+                    key: key.clone(),
+                    value: value.clone(),
+                    mod_rev,
+                    create_rev,
+                });
             }
-            if last.is_some_and(|(lk, _, _)| lk != k) {
-                flush(&mut out, last.take());
-            }
-            last = Some((k, *r, v));
         }
-        flush(&mut out, last);
         Ok(out)
     }
 
@@ -580,6 +566,7 @@ impl Store {
             now_ms: r.u64()?,
             by_time: BTreeMap::new(),
             data: BTreeMap::new(),
+            keys: BTreeSet::new(),
             audit: BTreeMap::new(),
         };
         for _ in 0..r.u64()? {
@@ -591,6 +578,7 @@ impl Store {
             let rev = r.u64()?;
             let value = r.opt_bytes()?;
             let create_rev = r.u64()?;
+            s.keys.insert(k.clone());
             s.data.insert((k, rev), Version { value, create_rev });
         }
         for _ in 0..r.u64()? {
@@ -631,6 +619,7 @@ impl Store {
                 .map_or(self.current, |(_, create_rev, _)| create_rev),
             None => 0,
         };
+        self.keys.insert(key.clone());
         self.data
             .insert((key, self.current), Version { value, create_rev });
     }
@@ -687,8 +676,21 @@ impl Store {
         if let Some((nk, nr, true)) = newest {
             drop.push((nk.clone(), nr));
         }
+        let dropped_keys: BTreeSet<Key> = drop.iter().map(|(k, _)| k.clone()).collect();
         for k in drop {
             self.data.remove(&k);
+        }
+        // A key whose last retained version was dropped leaves the index;
+        // one recreated after `rev` still has versions and stays.
+        for k in dropped_keys {
+            if self
+                .data
+                .range((k.clone(), 0)..=(k.clone(), Revision::MAX))
+                .next()
+                .is_none()
+            {
+                self.keys.remove(&k);
+            }
         }
         self.by_time.retain(|_, r| *r >= rev);
         self.audit = self.audit.split_off(&(rev, Key::new()));
@@ -762,6 +764,132 @@ mod tests {
             keys(s.range(b"a", b"c", Some(3)).unwrap()),
             vec![("a".into(), 1), ("b".into(), 2)]
         );
+    }
+
+    /// The pre-index `range`: scan every retained version and keep the newest
+    /// live one per key. The indexed implementation must agree with it.
+    fn range_brute_force(s: &Store, start: &[u8], end: &[u8], rev: Revision) -> Vec<KeyValue> {
+        let mut out: Vec<KeyValue> = Vec::new();
+        let mut last: Option<(&Key, Revision, &Version)> = None;
+        let flush = |out: &mut Vec<KeyValue>, last: Option<(&Key, Revision, &Version)>| {
+            if let Some((
+                k,
+                r,
+                Version {
+                    value: Some(v),
+                    create_rev,
+                },
+            )) = last
+            {
+                out.push(KeyValue {
+                    key: k.clone(),
+                    value: v.clone(),
+                    mod_rev: r,
+                    create_rev: *create_rev,
+                });
+            }
+        };
+        for ((k, r), v) in s.data.range((start.to_vec(), 0)..) {
+            if !end.is_empty() && k.as_slice() >= end {
+                break;
+            }
+            if *r > rev {
+                continue;
+            }
+            if last.is_some_and(|(lk, _, _)| lk != k) {
+                flush(&mut out, last.take());
+            }
+            last = Some((k, *r, v));
+        }
+        flush(&mut out, last);
+        out
+    }
+
+    #[test]
+    fn range_matches_brute_force_over_random_history() {
+        let keys: [&[u8]; 7] = [b"a", b"a/1", b"a/2", b"b", b"c", b"d", b"e"];
+        let bounds: [(&[u8], &[u8]); 5] = [
+            (b"", b""),
+            (b"a", b"b"),
+            (b"a/", b"a0"),
+            (b"b", b""),
+            (b"d", b"b"),
+        ];
+        for seed in 1..=50u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let mut s = Store::new();
+            for step in 0..200 {
+                let key = keys[rng.next(keys.len() as u64) as usize].to_vec();
+                let cmd = match rng.next(10) {
+                    0..=5 => Command::Put {
+                        key,
+                        value: vec![rng.next(256) as u8],
+                    },
+                    6..=8 => Command::Delete { key },
+                    _ => Command::Compact {
+                        rev: rng.next(s.current_revision() + 1),
+                    },
+                };
+                let _ = s.apply(cmd);
+                if step % 17 != 0 {
+                    continue;
+                }
+                // The index is exactly the distinct keys retained in `data`;
+                // any drift between the two fails here.
+                let distinct: BTreeSet<Key> = s.data.keys().map(|(k, _)| k.clone()).collect();
+                assert_eq!(s.keys, distinct, "seed {seed} step {step} index drift");
+                // Snapshot load rebuilds the same index.
+                let back = Store::from_bytes(&s.to_bytes()).unwrap();
+                assert_eq!(back, s, "seed {seed} step {step} snapshot");
+                for rev in s.compacted_revision()..=s.current_revision() {
+                    for (start, end) in bounds {
+                        assert_eq!(
+                            s.range(start, end, Some(rev)).unwrap(),
+                            range_brute_force(&s, start, end, rev),
+                            "seed {seed} step {step} rev {rev} bounds {start:?}..{end:?}"
+                        );
+                    }
+                }
+                assert_eq!(
+                    s.range(b"", b"", None).unwrap(),
+                    range_brute_force(&s, b"", b"", s.current_revision()),
+                    "seed {seed} step {step} latest"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn range_does_not_resurrect_tombstoned_or_compacted_away_keys() {
+        let mut s = Store::new();
+        put(&mut s, "a", "1"); // 1
+        put(&mut s, "b", "1"); // 2
+        s.apply(Command::Delete { key: "a".into() }).unwrap(); // 3, tombstone
+                                                               // Tombstoned but retained: still indexed, never emitted.
+        assert!(s.keys.contains(b"a".as_slice()));
+        assert_eq!(
+            s.range(b"", b"", None)
+                .unwrap()
+                .iter()
+                .map(|kv| kv.key.clone())
+                .collect::<Vec<_>>(),
+            [b"b".to_vec()]
+        );
+        // Compaction drops every version of "a": it leaves the index and
+        // does not reappear, including after a snapshot round-trip.
+        s.apply(Command::Compact { rev: 3 }).unwrap();
+        assert!(!s.keys.contains(b"a".as_slice()));
+        assert_eq!(s.range(b"a", b"b", None).unwrap(), []);
+        let back = Store::from_bytes(&s.to_bytes()).unwrap();
+        assert_eq!(
+            back.range(b"", b"", None).unwrap(),
+            s.range(b"", b"", None).unwrap()
+        );
+        // Recreating it after compaction indexes it again with the new create_rev.
+        put(&mut s, "a", "2"); // 4
+        let got = s.range(b"a", b"b", None).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!((got[0].mod_rev, got[0].create_rev), (4, 4));
     }
 
     #[test]
