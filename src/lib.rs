@@ -56,7 +56,8 @@ pub enum Command {
     /// Several [`TxnOp`]s applied atomically: every `expected_mod_rev` is checked first and,
     /// if all hold, every changed key is written in one revision. On a mismatch nothing is
     /// written and the first mismatching op (in order) reports [`Error::CasConflict`].
-    /// Keys must be distinct; [`Command::decode`] rejects duplicates.
+    /// Keys must be distinct: [`Command::decode`] rejects duplicates, and applying a
+    /// duplicate-key `Txn` fails with [`Error::DuplicateKey`] and writes nothing.
     Txn {
         ops: Vec<TxnOp>,
     },
@@ -212,7 +213,7 @@ impl Command {
                         value: r.opt_bytes()?,
                     });
                 }
-                if has_duplicate_keys(&ops) {
+                if duplicate_key(&ops).is_some() {
                     return None;
                 }
                 Command::Txn { ops }
@@ -227,10 +228,12 @@ impl Command {
     }
 }
 
-fn has_duplicate_keys(ops: &[TxnOp]) -> bool {
+/// The first key (in sorted order, so every replica reports the same one) that
+/// appears in more than one op, if any.
+fn duplicate_key(ops: &[TxnOp]) -> Option<Key> {
     let mut keys: Vec<&Key> = ops.iter().map(|o| &o.key).collect();
     keys.sort();
-    keys.windows(2).any(|w| w[0] == w[1])
+    keys.windows(2).find(|w| w[0] == w[1]).map(|w| w[0].clone())
 }
 
 /// How much history to keep readable. Hosts turn it into a compaction with
@@ -263,6 +266,10 @@ pub enum Error {
     FutureRevision { current: Revision },
     /// CAS precondition failed; `actual` is the key's current mod revision (0 if absent).
     CasConflict { actual: Revision },
+    /// A [`Command::Txn`] named the same key in more than one op; nothing was written.
+    /// `key` is the first duplicated key in sorted order. Not retryable as-is: the
+    /// caller must merge the duplicate ops into one.
+    DuplicateKey { key: Key },
 }
 
 /// One stored version of a key. `create_rev` lives next to the value so that compaction,
@@ -353,11 +360,8 @@ impl Store {
                 Ok(self.write(key, value, by))
             }
             Command::Txn { ops } => {
-                // shortcut: a duplicate-key Txn is a deterministic no-op because adding an
-                // `Error` variant would break fleetr-api's exhaustive `From<StoreError>`;
-                // `decode` already rejects it. Add `Error::DuplicateKey` once api handles it.
-                if has_duplicate_keys(&ops) {
-                    return Ok(self.current);
+                if let Some(key) = duplicate_key(&ops) {
+                    return Err(Error::DuplicateKey { key });
                 }
                 for op in &ops {
                     let actual = self.latest(&op.key, self.current).map_or(0, |(r, _, _)| r);
@@ -1642,8 +1646,15 @@ mod tests {
         };
         assert_eq!(Command::decode(&dup.encode()), None);
         let mut s = Store::new();
-        assert_eq!(s.apply(dup), Ok(0));
-        assert_eq!(s, Store::new(), "a duplicate-key Txn changes nothing");
+        put(&mut s, "a", "0");
+        let before = s.clone();
+        assert_eq!(
+            s.apply(dup),
+            Err(Error::DuplicateKey { key: b"a".to_vec() })
+        );
+        assert_eq!(s, before, "a duplicate-key Txn changes nothing");
+        assert_eq!(s.current_revision(), 1);
+        assert_eq!(val(&s, "a", None).as_deref(), Some("0"));
         // Distinct keys still decode.
         let ok = Command::Txn {
             ops: vec![op("a", 0, Some("1")), op("b", 0, None)],
