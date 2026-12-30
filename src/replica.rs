@@ -13,13 +13,27 @@
 //! Before a committed compaction is applied, the audit records it would drop are appended
 //! to the replica's [`AuditSegment`], so [`Replica::audit`] keeps answering for them.
 //!
-//! The Raft snapshot image is the store image plus the whole audit segment, so a node that
-//! installs a snapshot taken after a compaction gets the archived records it lacks and
-//! answers audit queries like the leader.
+//! The Raft snapshot image is the store image followed by the archived audit records, so a
+//! node that installs a snapshot taken after a compaction gets the records it lacks and
+//! answers audit queries like the leader. Installing merges only the records above the
+//! receiver segment's last revision, so a receiver that already holds part of the archive
+//! is not duplicated, and installing the same image twice is a no-op for the segment.
 //!
-//! shortcut: the snapshot carries the whole audit segment, which is fine while it is small
-//! (the segment is already held in memory); ship only the records above the receiver's last
-//! revision, or stream them, once the segment exceeds a few MiB.
+//! The image is not trimmed to the receiver: it is encoded once, in [`Replica::compact`],
+//! before any receiver is known, the same image is stored in the WAL (where it restores a
+//! lost segment on restart) and `fleetr-raft` chunks that one image to whichever peer
+//! lags. The Raft messages carry no receiver audit watermark, so the leader cannot learn
+//! which records a given receiver already holds; trimming per receiver would need a
+//! `fleetr-raft` protocol change (a watermark in the append/snapshot responses plus
+//! per-peer snapshot encoding), which is out of this crate's scope. Instead the transfer
+//! is streamed in bounded chunks: `fleetr-raft` sends the image as
+//! `SnapshotChunk` messages of at most `SNAPSHOT_CHUNK_BYTES` with a bounded in-flight
+//! window, encoding streams records out of the segment one at a time, and installing
+//! validates then merges them in bounded batches, so neither message size nor the record
+//! working set grows with the archive. Hypothesis: total transferred bytes still grow
+//! with the archive, which matters only once segments reach sizes where re-shipping them
+//! to a mostly caught-up peer dominates recovery time; verify by measuring snapshot
+//! install time against segment size before paying for the protocol change.
 
 use crate::codec::{scan_frames, write_frame, Framing, Reader, Writer};
 use crate::{AuditQuery, AuditRecord, AuditSegment, Command, Error, MemAudit, Revision, Store};
@@ -380,11 +394,10 @@ impl<W: Wal, A: AuditSegment> Replica<W, A> {
         let mut audit = audit;
         let (store, applied) = match &snap {
             Some(s) => {
-                let (store, archived) = decode_image(&s.data)?;
                 // The segment can be shorter than the snapshot's archive (for example a
                 // segment file lost or replaced while the WAL survived); the image is the
                 // source of the missing records.
-                merge_archived(&mut audit, &archived)?;
+                let store = install_image(&s.data, &mut audit)?;
                 (store, s.index)
             }
             None => (Store::new(), 0),
@@ -464,11 +477,9 @@ impl<W: Wal, A: AuditSegment> Replica<W, A> {
         };
         if let Some(s) = out.snapshot {
             let installed = if s.index > self.applied {
-                let (store, archived) = decode_image(&s.data)?;
                 // Archive first: if we crash before the WAL has the snapshot, the extra
                 // records are skipped later by the revision check.
-                merge_archived(&mut self.audit, &archived)?;
-                Some(store)
+                Some(install_image(&s.data, &mut self.audit)?)
             } else {
                 None
             };
@@ -512,8 +523,9 @@ impl<W: Wal, A: AuditSegment> Replica<W, A> {
     }
 }
 
-/// Snapshot image: the store image followed by the audit segment, streamed
-/// record by record from the segment (never materialized as a whole).
+/// Snapshot image: the store image, then the archived record count, then the records
+/// streamed one at a time from the segment. The format is unchanged from the first
+/// version of this encoding, so an image written by an older build still installs.
 fn encode_image<A: AuditSegment>(store: &Store, archived: &A) -> io::Result<Vec<u8>> {
     let mut w = Writer::default();
     w.bytes(&store.to_bytes());
@@ -525,27 +537,54 @@ fn encode_image<A: AuditSegment>(store: &Store, archived: &A) -> io::Result<Vec<
     Ok(w.0)
 }
 
-fn decode_image(data: &[u8]) -> io::Result<(Store, Vec<AuditRecord>)> {
+/// Records merged into the segment per `append` during install: bounds the record
+/// working set (and, for a file segment, the fsync count) whatever the archive size.
+const INSTALL_BATCH: usize = 128;
+
+/// Decode a snapshot image and merge its archived records into `audit`, returning the
+/// store. Only records above the segment's last revision are appended, so a receiver
+/// that already holds part of the archive keeps exactly one copy of each record and
+/// installing the same image twice does not duplicate anything.
+///
+/// Two passes over the record bytes: the first validates that every record parses and
+/// revisions strictly increase (every writer of a segment appends in revision order),
+/// so a corrupt image merges nothing; the second streams the missing records into the
+/// segment in [`INSTALL_BATCH`] batches instead of materializing the archive.
+fn install_image<A: AuditSegment>(data: &[u8], audit: &mut A) -> io::Result<Store> {
     let corrupt = || io::Error::new(io::ErrorKind::InvalidData, "corrupt store snapshot");
     let mut r = Reader(data);
     let store = Store::from_bytes(&r.bytes().ok_or_else(corrupt)?).ok_or_else(corrupt)?;
-    let mut archived = Vec::new();
-    for _ in 0..r.u64().ok_or_else(corrupt)? {
-        archived.push(AuditRecord::read(&mut r).ok_or_else(corrupt)?);
+    let count = r.u64().ok_or_else(corrupt)?;
+    let records = r.0;
+    let mut prev = 0;
+    for _ in 0..count {
+        let rec = AuditRecord::read(&mut r).ok_or_else(corrupt)?;
+        if rec.revision <= prev {
+            return Err(corrupt());
+        }
+        prev = rec.revision;
     }
     r.end().ok_or_else(corrupt)?;
-    Ok((store, archived))
-}
 
-/// Append the records of `archived` above the segment's last revision. Both sides are in
-/// revision order: every writer of a segment only appends above its last revision.
-fn merge_archived<A: AuditSegment>(audit: &mut A, archived: &[AuditRecord]) -> io::Result<()> {
     let last = audit.last_revision();
-    let from = archived.partition_point(|r| r.revision <= last);
-    if from < archived.len() {
-        audit.append(&archived[from..])?;
+    let mut r = Reader(records);
+    let mut batch: Vec<AuditRecord> = Vec::with_capacity(INSTALL_BATCH);
+    for _ in 0..count {
+        // Validated above; a parse failure here cannot happen on the same bytes.
+        let rec = AuditRecord::read(&mut r).ok_or_else(corrupt)?;
+        if rec.revision <= last {
+            continue;
+        }
+        batch.push(rec);
+        if batch.len() == INSTALL_BATCH {
+            audit.append(&batch)?;
+            batch.clear();
+        }
     }
-    Ok(())
+    if !batch.is_empty() {
+        audit.append(&batch)?;
+    }
+    Ok(store)
 }
 
 #[cfg(test)]
@@ -1000,9 +1039,11 @@ mod tests {
     type Node3 = Replica<MemWal, MemAudit>;
 
     /// Deliver messages among live replicas until the network is quiet; node `cut` is
-    /// partitioned away (nothing to or from it is delivered).
-    fn pump(rs: &mut [Node3], cut: Option<u64>, ticks: usize) {
+    /// partitioned away (nothing to or from it is delivered). Returns the largest
+    /// snapshot chunk payload delivered and how many chunks there were.
+    fn pump(rs: &mut [Node3], cut: Option<u64>, ticks: usize) -> (usize, usize) {
         let mut queue: Vec<Message> = Vec::new();
+        let (mut max_chunk, mut chunks) = (0, 0);
         for _ in 0..ticks {
             for r in rs.iter_mut() {
                 queue.extend(r.step(Input::Tick).unwrap().messages);
@@ -1012,11 +1053,16 @@ mod tests {
                     if Some(m.to) == cut || Some(m.from) == cut {
                         continue;
                     }
+                    if let fleetr_raft::Body::SnapshotChunk(c) = &m.body {
+                        max_chunk = max_chunk.max(c.data.len());
+                        chunks += 1;
+                    }
                     let r = rs.iter_mut().find(|r| r.node().id() == m.to).unwrap();
                     queue.extend(r.step(Input::Message(m)).unwrap().messages);
                 }
             }
         }
+        (max_chunk, chunks)
     }
 
     #[test]
@@ -1094,6 +1140,129 @@ mod tests {
         let r = Replica::open_with_audit(cfg(cut), wal, audit).unwrap();
         assert_eq!(r.audit(&q).unwrap(), want);
         assert_eq!(r.into_parts().1.len(), 4);
+    }
+
+    #[test]
+    fn snapshot_image_install_merges_missing_records_once_and_rejects_corruption() {
+        let rec = |revision: u64| AuditRecord {
+            revision,
+            key: format!("pods/{revision}").into(),
+            op: crate::AuditOp::Put,
+            actor: "alice".into(),
+            reason: Some(format!("change {revision}")),
+            time_ms: revision * 10,
+            denial: None,
+        };
+        let want: Vec<_> = (1..=6).map(rec).collect();
+        let mut full = MemAudit::default();
+        full.append(&want).unwrap();
+        let image = encode_image(&Store::new(), &full).unwrap();
+
+        // A receiver that already holds part of the archive ends with exactly one
+        // copy of every record, and installing the same image again adds nothing.
+        let mut partial = MemAudit::default();
+        partial.append(&want[..3]).unwrap();
+        install_image(&image, &mut partial).unwrap();
+        assert_eq!(partial.query(&AuditQuery::default()).unwrap(), want);
+        install_image(&image, &mut partial).unwrap();
+        assert_eq!(partial.len(), 6, "second install duplicates nothing");
+
+        // A fresh receiver gets the whole archive.
+        let mut fresh = MemAudit::default();
+        install_image(&image, &mut fresh).unwrap();
+        assert_eq!(fresh.query(&AuditQuery::default()).unwrap(), want);
+
+        // An image in the original hand-written layout (store bytes, count, records)
+        // still installs: the format did not change.
+        let mut w = Writer::default();
+        w.bytes(&Store::new().to_bytes());
+        w.u64(want.len() as u64);
+        want.iter().for_each(|r| r.write(&mut w));
+        let mut old = MemAudit::default();
+        install_image(&w.0, &mut old).unwrap();
+        assert_eq!(old.query(&AuditQuery::default()).unwrap(), want);
+
+        // A truncated image and an out-of-order archive are rejected whole: the
+        // receiver segment is left exactly as it was.
+        let mut seg = MemAudit::default();
+        seg.append(&want[..2]).unwrap();
+        assert!(install_image(&image[..image.len() - 1], &mut seg).is_err());
+        let mut w = Writer::default();
+        w.bytes(&Store::new().to_bytes());
+        w.u64(2);
+        rec(5).write(&mut w);
+        rec(4).write(&mut w);
+        assert!(install_image(&w.0, &mut seg).is_err());
+        assert_eq!(seg.query(&AuditQuery::default()).unwrap(), want[..2]);
+    }
+
+    #[test]
+    fn large_archive_installs_in_bounded_chunks_to_a_partial_receiver() {
+        let cfg = |id| Config {
+            id,
+            voters: vec![1, 2, 3],
+            election_ticks: 10,
+            heartbeat_ticks: 2,
+            seed: id,
+        };
+        let mut rs: Vec<Node3> = (1..=3)
+            .map(|id| Replica::open(cfg(id), MemWal::default()).unwrap())
+            .collect();
+        pump(&mut rs, None, 60);
+        let leader = rs
+            .iter()
+            .position(|r| r.node().role() == fleetr_raft::Role::Leader)
+            .expect("a leader");
+        let cut = rs[(leader + 1) % 3].node().id();
+        // Long reasons make each archived record ~4 KiB, so the archive spans
+        // several snapshot chunks.
+        let audited = |i: u64| Command::Audited {
+            actor: "alice".into(),
+            reason: Some(format!("change {i} {}", "x".repeat(4096))),
+            cmd: Box::new(Command::Put {
+                key: format!("pods/{i}").into(),
+                value: b"v".to_vec(),
+            }),
+        };
+        // Phase 1 replicates to everyone; the compaction archives revisions 1..=29
+        // on every node, so the cut follower starts phase 2 holding part of the
+        // archive the snapshot will carry.
+        for i in 0..30 {
+            rs[leader].propose(&audited(i)).unwrap();
+            pump(&mut rs, None, 3);
+        }
+        rs[leader].propose(&Command::Compact { rev: 30 }).unwrap();
+        pump(&mut rs, None, 10);
+        let fi = rs.iter().position(|r| r.node().id() == cut).unwrap();
+        assert_eq!(rs[fi].audit.len(), 29, "partial archive before the cut");
+
+        // Phase 2 is cut off from the follower; a second compaction archives
+        // revisions up to 59 on the leader, then the Raft log is compacted away.
+        for i in 30..60 {
+            rs[leader].propose(&audited(i)).unwrap();
+            pump(&mut rs, Some(cut), 3);
+        }
+        rs[leader].propose(&Command::Compact { rev: 60 }).unwrap();
+        pump(&mut rs, Some(cut), 10);
+        for r in rs.iter_mut().filter(|r| r.node().id() != cut) {
+            r.compact().unwrap();
+        }
+        pump(&mut rs, Some(cut), 5);
+        assert_eq!(rs[leader].audit.len(), 59);
+
+        // Heal: the archive crosses as bounded chunks, never one whole-image
+        // message, and the partial receiver merges without duplicating its part.
+        let (max_chunk, chunks) = pump(&mut rs, None, 120);
+        assert!(chunks >= 2, "archive streamed as {chunks} chunks");
+        assert!(
+            max_chunk <= fleetr_raft::SNAPSHOT_CHUNK_BYTES,
+            "largest chunk {max_chunk} exceeds the bound"
+        );
+        assert_eq!(rs[fi].store().compacted_revision(), 60);
+        assert_eq!(rs[fi].audit.len(), 59, "no duplicated archived records");
+        let q = AuditQuery::default();
+        assert_eq!(rs[fi].audit(&q).unwrap(), rs[leader].audit(&q).unwrap());
+        assert_eq!(rs[fi].audit(&q).unwrap().len(), 60);
     }
 
     #[test]
