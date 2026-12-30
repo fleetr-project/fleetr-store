@@ -173,6 +173,7 @@ const FAULTS: Faults = Faults {
     partition: 10,
     heal: 100,
     crash: 3,
+    torn: 0,
     restart: 100,
     max_down: 2,
 };
