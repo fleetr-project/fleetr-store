@@ -15,9 +15,11 @@
 //!
 //! The Raft snapshot image is the store image followed by the archived audit records, so a
 //! node that installs a snapshot taken after a compaction gets the records it lacks and
-//! answers audit queries like the leader. Installing merges only the records above the
-//! receiver segment's last revision, so a receiver that already holds part of the archive
-//! is not duplicated, and installing the same image twice is a no-op for the segment.
+//! answers audit queries like the leader. Installing merges only the records the
+//! receiver segment does not already hold (deduplicated by `(revision, key)`, since a
+//! multi-key Txn writes several records at one revision), so a receiver that already
+//! holds part of the archive is not duplicated, and installing the same image twice
+//! is a no-op for the segment.
 //!
 //! The image is not trimmed to the receiver: it is encoded once, in [`Replica::compact`],
 //! before any receiver is known, the same image is stored in the WAL (where it restores a
@@ -506,9 +508,9 @@ impl<W: Wal, A: AuditSegment> Replica<W, A> {
             // node skips it the same way, so state stays identical.
             if let Some(cmd) = Command::decode(&e.data) {
                 // Archive before applying: a crash in between re-applies the entry, and
-                // `last` keeps the re-archive from duplicating records.
-                let last = self.audit.last_revision();
-                let recs = self.store.audit_to_archive(&cmd, last);
+                // the segment tail check keeps the re-archive from duplicating records
+                // (or losing the rest of a revision the segment ends in the middle of).
+                let recs = crate::audit::to_archive(&self.store, &cmd, &self.audit)?;
                 if !recs.is_empty() {
                     self.audit.append(&recs)?;
                 }
@@ -542,14 +544,20 @@ fn encode_image<A: AuditSegment>(store: &Store, archived: &A) -> io::Result<Vec<
 const INSTALL_BATCH: usize = 128;
 
 /// Decode a snapshot image and merge its archived records into `audit`, returning the
-/// store. Only records above the segment's last revision are appended, so a receiver
+/// store. Only records the segment does not already hold are appended, so a receiver
 /// that already holds part of the archive keeps exactly one copy of each record and
-/// installing the same image twice does not duplicate anything.
+/// installing the same image twice does not duplicate anything. Deduplication is by
+/// `(revision, key)`: a multi-key `Txn` writes several records at one revision, and
+/// a receiver segment can end mid-revision, so its last revision alone does not say
+/// which of that revision's records it holds.
 ///
-/// Two passes over the record bytes: the first validates that every record parses and
-/// revisions strictly increase (every writer of a segment appends in revision order),
-/// so a corrupt image merges nothing; the second streams the missing records into the
-/// segment in [`INSTALL_BATCH`] batches instead of materializing the archive.
+/// Two passes over the record bytes: the first validates that every record parses,
+/// revisions do not decrease (every writer of a segment appends in revision order;
+/// several records may share a revision), and no `(revision, key)` repeats, so a
+/// corrupt image merges nothing; the second streams the missing records into the
+/// segment in [`INSTALL_BATCH`] batches instead of materializing the archive. The
+/// validation set holds only the current revision's keys, so its size is bounded by
+/// one write's key count, not by the archive.
 fn install_image<A: AuditSegment>(data: &[u8], audit: &mut A) -> io::Result<Store> {
     let corrupt = || io::Error::new(io::ErrorKind::InvalidData, "corrupt store snapshot");
     let mut r = Reader(data);
@@ -557,22 +565,29 @@ fn install_image<A: AuditSegment>(data: &[u8], audit: &mut A) -> io::Result<Stor
     let count = r.u64().ok_or_else(corrupt)?;
     let records = r.0;
     let mut prev = 0;
+    let mut keys_at_prev = std::collections::BTreeSet::new();
     for _ in 0..count {
         let rec = AuditRecord::read(&mut r).ok_or_else(corrupt)?;
-        if rec.revision <= prev {
+        if rec.revision == 0 || rec.revision < prev {
             return Err(corrupt());
         }
-        prev = rec.revision;
+        if rec.revision > prev {
+            keys_at_prev.clear();
+            prev = rec.revision;
+        }
+        if !keys_at_prev.insert(rec.key) {
+            return Err(corrupt());
+        }
     }
     r.end().ok_or_else(corrupt)?;
 
-    let last = audit.last_revision();
+    let (last, held_at_last) = crate::audit::tail_keys(audit)?;
     let mut r = Reader(records);
     let mut batch: Vec<AuditRecord> = Vec::with_capacity(INSTALL_BATCH);
     for _ in 0..count {
         // Validated above; a parse failure here cannot happen on the same bytes.
         let rec = AuditRecord::read(&mut r).ok_or_else(corrupt)?;
-        if rec.revision <= last {
+        if rec.revision < last || (rec.revision == last && held_at_last.contains(&rec.key)) {
             continue;
         }
         batch.push(rec);
@@ -1194,6 +1209,116 @@ mod tests {
         rec(4).write(&mut w);
         assert!(install_image(&w.0, &mut seg).is_err());
         assert_eq!(seg.query(&AuditQuery::default()).unwrap(), want[..2]);
+    }
+
+    #[test]
+    fn snapshot_image_install_accepts_several_records_at_one_revision() {
+        // A multi-key Txn writes one audit record per key, all at the single new
+        // revision, so a real archive ends with several records sharing a revision.
+        let rec = |revision: u64, key: &str| AuditRecord {
+            revision,
+            key: key.into(),
+            op: crate::AuditOp::Put,
+            actor: "alice".into(),
+            reason: None,
+            time_ms: revision * 10,
+            denial: None,
+        };
+        let want = vec![
+            rec(1, "pods/a"),
+            rec(2, "pods/a"),
+            rec(2, "pods/b"),
+            rec(2, "pods/c"),
+        ];
+        let mut full = MemAudit::default();
+        full.append(&want).unwrap();
+        let image = encode_image(&Store::new(), &full).unwrap();
+        let sorted = |seg: &MemAudit| {
+            let mut got = seg.query(&AuditQuery::default()).unwrap();
+            got.sort_by(|a, b| (a.revision, &a.key).cmp(&(b.revision, &b.key)));
+            got
+        };
+
+        // A fresh receiver gets every record, and a second install is a no-op
+        // even though the archive ends mid-revision-count (three at revision 2).
+        let mut fresh = MemAudit::default();
+        install_image(&image, &mut fresh).unwrap();
+        assert_eq!(sorted(&fresh), want);
+        install_image(&image, &mut fresh).unwrap();
+        assert_eq!(fresh.len(), 4, "second install duplicates nothing");
+
+        // A receiver whose segment ends mid-revision (only pods/b of revision 2,
+        // e.g. a torn append) gains the missing keys of that revision without
+        // duplicating the one it holds.
+        let mut partial = MemAudit::default();
+        partial.append(&[want[0].clone(), want[2].clone()]).unwrap();
+        install_image(&image, &mut partial).unwrap();
+        assert_eq!(sorted(&partial), want);
+        install_image(&image, &mut partial).unwrap();
+        assert_eq!(partial.len(), 4, "second install duplicates nothing");
+
+        // Decreasing revisions and a duplicated (revision, key) are still
+        // rejected whole, leaving the receiver untouched.
+        for bad in [
+            vec![rec(2, "pods/a"), rec(1, "pods/a")],
+            vec![rec(2, "pods/a"), rec(2, "pods/a")],
+        ] {
+            let mut seg = MemAudit::default();
+            seg.append(&want[..1]).unwrap();
+            let mut w = Writer::default();
+            w.bytes(&Store::new().to_bytes());
+            w.u64(bad.len() as u64);
+            bad.iter().for_each(|r| r.write(&mut w));
+            assert!(install_image(&w.0, &mut seg).is_err());
+            assert_eq!(seg.query(&AuditQuery::default()).unwrap(), want[..1]);
+        }
+    }
+
+    #[test]
+    fn multi_key_txn_archive_installs_after_compaction() {
+        // End to end through the real writers: a Txn over three keys at one
+        // revision, a later write, compaction archiving both revisions, then a
+        // snapshot image installed into a fresh segment.
+        let mut store = Store::new();
+        let op = |key: &str| crate::TxnOp {
+            key: key.into(),
+            expected_mod_rev: 0,
+            value: Some(b"v".to_vec()),
+        };
+        store
+            .apply(Command::Txn {
+                ops: vec![op("pods/a"), op("pods/b"), op("pods/c")],
+            })
+            .unwrap(); // revision 1: three audit records
+        store
+            .apply(Command::Put {
+                key: "pods/d".into(),
+                value: b"v".to_vec(),
+            })
+            .unwrap(); // revision 2
+        store
+            .apply(Command::Put {
+                key: "pods/e".into(),
+                value: b"v".to_vec(),
+            })
+            .unwrap(); // revision 3
+        let compact = Command::Compact { rev: 3 };
+        let archived = store.audit_to_archive(&compact, 0, &Default::default());
+        assert_eq!(archived.len(), 4);
+        assert_eq!(archived.iter().filter(|r| r.revision == 1).count(), 3);
+        store.apply(compact).unwrap();
+
+        let mut leader_seg = MemAudit::default();
+        leader_seg.append(&archived).unwrap();
+        let image = encode_image(&store, &leader_seg).unwrap();
+        let mut fresh = MemAudit::default();
+        let installed = install_image(&image, &mut fresh).unwrap();
+        assert_eq!(installed, store);
+        assert_eq!(
+            fresh.query(&AuditQuery::default()).unwrap(),
+            archived,
+            "every same-revision record survives the install"
+        );
     }
 
     #[test]
