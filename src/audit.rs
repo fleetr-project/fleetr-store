@@ -9,6 +9,7 @@
 
 use crate::codec::{crc32, write_frame, Framing, Reader, Writer};
 use crate::{Key, Revision};
+use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::RangeInclusive;
@@ -207,6 +208,38 @@ pub(crate) fn archived_in_range<A: AuditSegment>(
         ..q.clone()
     };
     seg.query(&narrowed)
+}
+
+/// The segment's newest revision and the keys it holds at that revision. A
+/// multi-key `Txn` writes several records at one revision and a segment can end
+/// mid-revision (a torn append), so deduplicating against the segment needs the
+/// `(revision, key)` identity of its tail, not the revision alone. Reads only the
+/// tail revision's records.
+pub(crate) fn tail_keys<A: AuditSegment>(seg: &A) -> io::Result<(Revision, BTreeSet<Key>)> {
+    let last = seg.last_revision();
+    if last == 0 {
+        return Ok((0, BTreeSet::new()));
+    }
+    let q = AuditQuery {
+        revisions: last..=last,
+        ..AuditQuery::default()
+    };
+    Ok((last, seg.query(&q)?.into_iter().map(|r| r.key).collect()))
+}
+
+/// The records a host must append to `seg` before applying `cmd` to `store`
+/// (see [`Store::audit_to_archive`](crate::Store::audit_to_archive)). The segment
+/// is only read for a compaction command, so ordinary writes pay no segment IO.
+pub(crate) fn to_archive<A: AuditSegment>(
+    store: &crate::Store,
+    cmd: &crate::Command,
+    seg: &A,
+) -> io::Result<Vec<AuditRecord>> {
+    if crate::compaction_rev(cmd).is_none() {
+        return Ok(Vec::new());
+    }
+    let (last, held_at_last) = tail_keys(seg)?;
+    Ok(store.audit_to_archive(cmd, last, &held_at_last))
 }
 
 /// Append-only storage for audit records of compacted revisions, in revision order.

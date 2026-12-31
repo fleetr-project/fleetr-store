@@ -30,8 +30,9 @@ impl<A: AuditSegment> AuditedStore<A> {
     }
 
     /// Reassemble after a restart from a persisted store and its segment. A segment that is
-    /// ahead of the store (crash between archive and apply) is fine: records are archived
-    /// only above the segment's newest revision, so re-applying never duplicates them.
+    /// ahead of the store (crash between archive and apply) is fine: records the
+    /// segment already holds (by `(revision, key)`) are not archived again, so
+    /// re-applying never duplicates them.
     pub fn from_parts(store: Store, audit: A) -> Self {
         AuditedStore { store, audit }
     }
@@ -63,8 +64,7 @@ impl<A: AuditSegment> AuditedStore<A> {
     /// an IO error from the segment leaves the store untouched (`Err` outer) and a crash
     /// between the two steps is repaired by applying the same command again.
     pub fn apply(&mut self, cmd: Command) -> io::Result<Result<Revision, Error>> {
-        let last = self.audit.last_revision();
-        let recs = self.store.audit_to_archive(&cmd, last);
+        let recs = crate::audit::to_archive(&self.store, &cmd, &self.audit)?;
         if !recs.is_empty() {
             self.audit.append(&recs)?;
         }
@@ -208,7 +208,7 @@ mod tests {
         // Crash between archive and apply: the segment has the records, the store does not
         // know about the compaction yet.
         let (store, mut seg) = h.into_parts();
-        let recs = store.audit_to_archive(&compact, 0);
+        let recs = store.audit_to_archive(&compact, 0, &Default::default());
         assert!(!recs.is_empty());
         seg.append(&recs).unwrap();
         let mut h = AuditedStore::from_parts(store, seg);

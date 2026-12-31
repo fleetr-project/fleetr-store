@@ -282,6 +282,15 @@ struct Version {
     create_rev: Revision,
 }
 
+/// The revision a compaction command (possibly stamped/audited) would compact to.
+pub(crate) fn compaction_rev(cmd: &Command) -> Option<Revision> {
+    match cmd {
+        Command::Compact { rev } => Some(*rev),
+        Command::Stamped { cmd, .. } | Command::Audited { cmd, .. } => compaction_rev(cmd),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Store {
     /// `None` value = tombstone.
@@ -471,21 +480,24 @@ impl Store {
     }
 
     /// The records a host must append to its [`AuditSegment`] before applying `cmd`:
-    /// for a compaction, every live record above `last_archived` (the segment's newest
-    /// revision) that the compaction would drop. Empty for any other command.
-    pub fn audit_to_archive(&self, cmd: &Command, last_archived: Revision) -> Vec<AuditRecord> {
-        let rev = match cmd {
-            Command::Compact { rev } => *rev,
-            Command::Stamped { cmd, .. } | Command::Audited { cmd, .. } => {
-                return self.audit_to_archive(cmd, last_archived)
-            }
-            _ => return Vec::new(),
+    /// for a compaction, every live record the compaction would drop that the segment
+    /// does not already hold. `last_archived` is the segment's newest revision and
+    /// `archived_at_last` the keys it holds at that revision: a multi-key `Txn` writes
+    /// several records at one revision, and a segment can end mid-revision (a torn
+    /// append), so the newest revision alone does not say which of its records are
+    /// already archived. Empty for any other command.
+    pub fn audit_to_archive(
+        &self,
+        cmd: &Command,
+        last_archived: Revision,
+        archived_at_last: &BTreeSet<Key>,
+    ) -> Vec<AuditRecord> {
+        let Some(rev) = compaction_rev(cmd) else {
+            return Vec::new();
         };
         self.audit
-            .range(
-                (last_archived.saturating_add(1), Key::new())
-                    ..(rev.max(last_archived.saturating_add(1)), Key::new()),
-            )
+            .range((last_archived, Key::new())..(rev.max(last_archived), Key::new()))
+            .filter(|(_, r)| r.revision != last_archived || !archived_at_last.contains(&r.key))
             .map(|(_, r)| r.clone())
             .collect()
     }
@@ -1083,9 +1095,25 @@ mod tests {
         };
         // Compaction to 3 drops revisions 1 and 2; archiving them first keeps the answers.
         let compact = audited("ops", None, Command::Compact { rev: 3 });
-        let archive = s.audit_to_archive(&compact, 0);
+        let archive = s.audit_to_archive(&compact, 0, &Default::default());
         assert_eq!(archive, all[..2]);
-        assert!(s.audit_to_archive(&p("x"), 0).is_empty());
+        assert!(s
+            .audit_to_archive(&p("x"), 0, &Default::default())
+            .is_empty());
+        // Re-archiving against a segment that already holds revision 2's record
+        // adds nothing; one ending at revision 2 without it (mid-revision) still
+        // gets it: the last revision alone does not prove the record is held.
+        assert!(s
+            .audit_to_archive(
+                &Command::Compact { rev: 3 },
+                2,
+                &BTreeSet::from([b"b".to_vec()])
+            )
+            .is_empty());
+        assert_eq!(
+            s.audit_to_archive(&Command::Compact { rev: 3 }, 2, &Default::default()),
+            all[1..2]
+        );
         s.apply(compact).unwrap();
         assert_eq!(s.audit(&archive, &AuditQuery::default()), all);
         assert_eq!(s.audit(&archive, &by_bob), all[2..]);
@@ -1093,9 +1121,6 @@ mod tests {
         assert_eq!(s.audit(&[], &AuditQuery::default()), all[2..]);
         // A duplicate archive of a live record is ignored; a re-archive adds nothing.
         assert_eq!(s.audit(&all, &AuditQuery::default()), all);
-        assert!(s
-            .audit_to_archive(&Command::Compact { rev: 3 }, 2)
-            .is_empty());
         // Live records travel with the snapshot.
         let back = Store::from_bytes(&s.to_bytes()).unwrap();
         assert_eq!(back.audit(&archive, &AuditQuery::default()), all);
@@ -1358,7 +1383,12 @@ mod tests {
                     audited(&by.0, by.1.as_deref(), cmd)
                 };
                 let last = archive.last().map_or(0, |r: &AuditRecord| r.revision);
-                archive.extend(s.audit_to_archive(&cmd, last));
+                let held: BTreeSet<Key> = archive
+                    .iter()
+                    .filter(|r| r.revision == last)
+                    .map(|r| r.key.clone())
+                    .collect();
+                archive.extend(s.audit_to_archive(&cmd, last, &held));
                 assert_eq!(s.apply(cmd.clone()), expect, "seed {seed} cmd {cmd:?}");
                 if expect == Ok(cur + 1) {
                     all_audit.push(AuditRecord {
@@ -1708,7 +1738,7 @@ mod tests {
 
         // Archive what a compaction to rev 3 drops: both records of rev 2 must be kept.
         let compact = Command::Compact { rev: 3 };
-        let archived = s.audit_to_archive(&compact, 0);
+        let archived = s.audit_to_archive(&compact, 0, &Default::default());
         assert_eq!(archived.iter().filter(|r| r.revision == 2).count(), 2);
         let before = s.audit(&archived, &AuditQuery::default());
         s.apply(compact).unwrap();
@@ -1855,7 +1885,7 @@ mod tests {
             value: b"v".to_vec(),
         })
         .unwrap();
-        let archive = s.audit_to_archive(&Command::Compact { rev: 2 }, 0);
+        let archive = s.audit_to_archive(&Command::Compact { rev: 2 }, 0, &Default::default());
         assert_eq!(archive.len(), 1);
         assert_eq!(archive[0].op, AuditOp::Denied);
         s.apply(Command::Compact { rev: 2 }).unwrap();
